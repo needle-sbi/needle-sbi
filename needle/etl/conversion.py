@@ -141,6 +141,60 @@ def _discover_three_body_decay_labels(input_dir: str | Path) -> List[str]:
     return [f.name[len(prefix) : -len(suffix)] for f in labels_files]
 
 
+def load_three_body_decay_awkward_array(input_dir: str | Path, label: str) -> ak.Array:
+    """Load a single `three_body_decay.generator.save_data` label as a nested Awkward Array.
+
+    Builds the same in-memory schema written to parquet by :func:`convert_numpy_to_parquet`
+    (`particle_1.E`/`.px`/`.py`/`.pz`, `particle_2.*`, `particle_3.*`, `label`, and any of
+    :data:`THREE_BODY_DECAY_TRUTH_SUFFIXES` found on disk), without writing anything to disk.
+    Useful for feeding the same underlying data into other parquet-writer libraries (e.g. for
+    cross-library partitioning stress tests) without duplicating the schema-construction logic.
+
+    Args:
+        input_dir (str | Path): Directory containing the `threebodydecay_*.npy` files, as
+            produced by `save_data`.
+        label (str): Which label to load.
+
+    Returns:
+        ak.Array: Nested Awkward Array with one entry per raw generated event, in original order.
+
+    Raises:
+        FileNotFoundError: If the required `threebodydecay_{label}.npy` or
+            `threebodydecay_labels_{label}.npy` file is missing.
+    """
+    input_dir = Path(input_dir)
+    events_path = input_dir / f"threebodydecay_{label}.npy"
+    labels_path = input_dir / f"threebodydecay_labels_{label}.npy"
+
+    if not events_path.exists():
+        raise FileNotFoundError(f"Missing required events file: {events_path}")
+    if not labels_path.exists():
+        raise FileNotFoundError(f"Missing required labels file: {labels_path}")
+
+    events = np.load(events_path)  # (n_events, n_particles, 4)
+    event_labels = np.load(labels_path)  # (n_events,)
+
+    out_dict = {}
+
+    for particle_index in range(events.shape[1]):
+        out_dict[f"particle_{particle_index + 1}"] = ak.zip(
+            {
+                component: np.ascontiguousarray(events[:, particle_index, component_index])
+                for component_index, component in enumerate(FOUR_VECTOR_COMPONENTS)
+            }
+        )
+
+    out_dict["label"] = event_labels
+
+    for suffix in THREE_BODY_DECAY_TRUTH_SUFFIXES:
+        truth_path = input_dir / f"threebodydecay_{suffix}_{label}.npy"
+
+        if truth_path.exists():
+            out_dict[suffix] = np.load(truth_path)
+
+    return ak.Array(out_dict)
+
+
 def convert_numpy_to_parquet(
     input_dir: str | Path,
     output_dir: str | Path,
@@ -216,36 +270,7 @@ def convert_numpy_to_parquet(
         if output_path.exists() and skip_existing:
             continue
 
-        events_path = input_dir / f"threebodydecay_{label}.npy"
-        labels_path = input_dir / f"threebodydecay_labels_{label}.npy"
-
-        if not events_path.exists():
-            raise FileNotFoundError(f"Missing required events file: {events_path}")
-        if not labels_path.exists():
-            raise FileNotFoundError(f"Missing required labels file: {labels_path}")
-
-        events = np.load(events_path)  # (n_events, n_particles, 4)
-        event_labels = np.load(labels_path)  # (n_events,)
-
-        out_dict = {}
-
-        for particle_index in range(events.shape[1]):
-            out_dict[f"particle_{particle_index + 1}"] = ak.zip(
-                {
-                    component: np.ascontiguousarray(events[:, particle_index, component_index])
-                    for component_index, component in enumerate(FOUR_VECTOR_COMPONENTS)
-                }
-            )
-
-        out_dict["label"] = event_labels
-
-        for suffix in THREE_BODY_DECAY_TRUTH_SUFFIXES:
-            truth_path = input_dir / f"threebodydecay_{suffix}_{label}.npy"
-
-            if truth_path.exists():
-                out_dict[suffix] = np.load(truth_path)
-
-        out_array = ak.Array(out_dict)
+        out_array = load_three_body_decay_awkward_array(input_dir, label)
         ak.to_parquet(out_array, output_path, row_group_size=row_group_size)
 
         meta_path = input_dir / f"threebodydecay_meta_{label}.json"
