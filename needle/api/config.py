@@ -1,50 +1,58 @@
-from pathlib import Path
-from typing import Union
+from __future__ import annotations
 
-from omegaconf import OmegaConf
+from pathlib import Path
+from typing import List, Optional, Sequence, Union
 
 from needle.utils.config_schema import MainConfig
 from needle.utils.config_utils import initialize_hydra_config
-from needle.utils.logging import ColorFormatter
-
-logger = ColorFormatter.get_logger("needle")
 
 
-class Config:
-    """Configuration manager - reuses needle's Hydra infrastructure"""
+def load_config(
+    config_file: Union[str, Path] = "conf/config.yaml",
+    overrides: Optional[Union[str, Sequence[str]]] = None,
+) -> MainConfig:
+    """Load and the Hydra config from file.
 
-    def __init__(self, config_path: Union[str, Path]):
-        self.config_path = Path(config_path).resolve()
+    This is a thin wrapper around :func:`needle.utils.config_utils.initialize_hydra_config`. It
+    returns the resolved :class:`~needle.utils.config_schema.MainConfig` as an OmegaConf ``DictConfig``,
+    with defaults applied, the ``*_override`` fields populated and the DAG validated.
 
-        if not self.config_path.exists():
-            raise FileNotFoundError(f"Config file not found: {config_path}")
+    Important:
+        Does not merge fields (e.g. estimator defaults merged into systematics), since that is handled
+        by the corresponding Task.
 
-        # Use the same config loader as LAW tasks (but without LAW dependency)
-        self.config: MainConfig = initialize_hydra_config(
-            config_dir=str(self.config_path.parent),
-            config_name=self.config_path.stem,
-        )
+    Args:
+        config_file: Path to a Hydra config file. Either a composable Hydra config or a resolved
+            config cached from a previous run. Defaults to ``conf/config.yaml``.
+        overrides: Hydra override strings, either a space-separated string as accepted by
+            ``--hydra-overrides`` on the CLI or a list of ``"key=value"`` strings.
 
-        logger.info(f"Loaded and resolved config from {config_path}")
-        logger.info(f"Config resolved: {self.config._resolved}")
+    Returns:
+        MainConfig: The fully-resolved config with all fields populated.
 
-    def get(self, key: str, default=None):
-        """Get config value by dot-notation key"""
-        return OmegaConf.select(OmegaConf.structured(self.config), key, default=default)
+    Raises:
+        FileNotFoundError: If `config_file` does not exist.
 
-    def __getattr__(self, name):
-        """Allow attribute access to config"""
-        if name in ["config", "config_path"]:
-            return object.__getattribute__(self, name)
-        return getattr(self.config, name)
+    Examples:
+        >>> from needle import load_config
+        >>> cfg = load_config("conf/config.yaml")
+        >>> cfg.results_path
+        >>> list(cfg.estimators.keys())
+    """
+    config_path = Path(config_file).resolve()
 
+    if not config_path.exists():
+        raise FileNotFoundError(f"Config file not found: {config_file}")
 
-def config(config_path: Union[str, Path]) -> Config:
-    """Load configuration using needle's Hydra infrastructure"""
-    return Config(config_path)
+    override_list: List[str] = overrides.split() if isinstance(overrides, str) else list(overrides or [])
+
+    return initialize_hydra_config(
+        config_dir=str(config_path.parent),
+        config_name=config_path.stem,
+        overrides=override_list,
+    )
 
 
 __all__ = [
-    "Config",
-    "config",
+    "load_config",
 ]

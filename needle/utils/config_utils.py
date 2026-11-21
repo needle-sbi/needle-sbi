@@ -1,24 +1,101 @@
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import graphlib
 import inspect
 from pathlib import Path
-from typing import Any, List, Literal, Mapping, Optional, Type, cast
+from typing import TYPE_CHECKING, Any, List, Literal, Mapping, Optional, Type, cast
 
 import hydra
-import luigi
+from hydra.core.override_parser.overrides_parser import OverridesParser
 from hydra.errors import ConfigCompositionException
 from omegaconf import DictConfig, OmegaConf
-from pytorch_lightning import LightningDataModule as LegacyDataModule
-from pytorch_lightning import LightningModule as LegacyModule
-from pytorch_lightning import Trainer as LegacyTrainer
+from omegaconf.errors import (
+    ConfigKeyError,
+    MissingMandatoryValue,
+    OmegaConfBaseException,
+)
 
-from needle.utils.config_schema import MainConfig
+if TYPE_CHECKING:
+    from luigi import Task
+
+from needle.utils.config_schema import (
+    EnsembleConfig,
+    EstimatorConfig,
+    FoldConfig,
+    MainConfig,
+    SystematicConfig,
+)
 from needle.utils.logging import ColorFormatter
 
 logger = ColorFormatter.get_logger("config")
 OmegaConf.register_new_resolver("if", lambda cond, t, f: t if cond else f)
+
+
+def merge_systematic_config(estimator_config: EstimatorConfig, systematic: str) -> SystematicConfig:
+    """Override the estimator config with the fields of one systematic variation.
+
+    Shared by the training/fold tasks and `needle.api.eval.Estimator` so a model is always rebuilt from
+    exactly the config it was trained with.
+    """
+    return OmegaConf.merge(
+        OmegaConf.to_container(estimator_config.expands.systematics[systematic], resolve=False),
+        estimator_config,
+    )  # type: ignore[return-value]
+
+
+class NeedleConfigError(Exception):
+    """A concise, user-facing error for problems found in a NEEDLE Hydra config file.
+
+    Raised in place of the raw omegaconf/hydra exception (whose message is buried under a
+    long internal traceback) so CLI/API users see just the actionable part: which config
+    key is the problem, and why.
+    """
+
+
+def _first_line(exc: BaseException) -> str:
+    text = str(exc).strip()
+    return text.splitlines()[0] if text else exc.__class__.__name__
+
+
+def _describe_config_key_error(exc: ConfigKeyError) -> str:
+    full_key = getattr(exc, "full_key", "") or _first_line(exc)
+    obj_type = getattr(exc, "object_type", None)
+
+    msg = f"Unknown config key '{full_key}'. "
+
+    if obj_type is not None and dataclasses.is_dataclass(obj_type):
+        valid_keys = sorted(f.name for f in dataclasses.fields(obj_type))
+        leaf_key = full_key.rsplit(".", 1)[-1]
+        close_matches = difflib.get_close_matches(leaf_key, valid_keys, n=3)
+
+        if close_matches:
+            msg += f"Did you mean: {', '.join(close_matches)}?"
+        elif valid_keys:
+            msg += f"Valid keys for {obj_type.__name__}: {', '.join(valid_keys)}."
+
+    return msg
+
+
+def _describe_missing_mandatory(exc: MissingMandatoryValue) -> str:
+    full_key = getattr(exc, "full_key", None) or _first_line(exc)
+    return (
+        f"Missing required config value for '{full_key}'. "
+        f"Set it in your config file, or pass it as a hydra override (e.g. '{full_key}=...')."
+    )
+
+
+def _describe_omegaconf_error(exc: OmegaConfBaseException) -> str:
+    full_key = getattr(exc, "full_key", None)
+    detail = _first_line(exc)
+    if full_key:
+        return f"Invalid value for config key '{full_key}': {detail}"
+    return f"Invalid config: {detail}"
+
+
+def _describe_composition_error(exc: ConfigCompositionException, config_name: str) -> str:
+    return f"Failed to compose Hydra config '{config_name}': {_first_line(exc)}"
 
 
 def validate_graph(self: "MainConfig") -> None:
@@ -53,6 +130,52 @@ def validate_graph(self: "MainConfig") -> None:
     return None
 
 
+def _normalize_expansion(value: Any, cls: Type) -> Any:
+    """Resolve a `int | dict` shorthand. If int, the value is assigned to `cls(num=<value>)`, a dict
+    is merged into the `cls`'s defaults.
+    """
+    if isinstance(value, int):
+        return OmegaConf.structured(cls(num=value))
+    if isinstance(value, (dict, DictConfig)):
+        return OmegaConf.merge(OmegaConf.structured(cls), value)
+    return value
+
+
+def _apply_overrides(cfg: DictConfig, overrides: List[str]) -> None:
+    """Apply Hydra override strings (`key=value`, `+key=value`, `++key=value`, `~key`) to `cfg` in place.
+
+    Hydra's own parser handles the grammar (lists, dicts, quoting, interpolations), but unlike
+    `hydra.compose(overrides=...)` keys that are absent from `cfg` are created rather than rejected.
+    The reason is that not all fields exist at the start of the config composition, with some fields
+    appearing only once defaults are applied and groups are resolved.
+    Unknown keys are caught later when `cfg` is merged into the `MainConfig` schema.
+    """
+    for override in OverridesParser.create().parse_overrides(overrides):
+        key = override.key_or_group
+
+        if override.is_delete():
+            parent, _, name = key.rpartition(".")
+            node = OmegaConf.select(cfg, parent) if parent else cfg
+
+            if not isinstance(node, DictConfig) or name not in node:
+                raise ConfigCompositionException(f"Could not delete '{key}'. Key not found in config")
+
+            if override.value() is not None:
+                current = OmegaConf.to_container(node, resolve=False)[name]  # type: ignore[index]
+                expected = override.value()
+
+                if current != expected:
+                    raise ConfigCompositionException(f"Could not delete '{key}={expected}' whose value is '{current}'")
+
+            del node[name]
+
+        else:
+            if override.is_add() and OmegaConf.select(cfg, key, default=None) is not None:
+                raise ConfigCompositionException(f"Could not append to '{key}'. The key already exists, use '++{key}'")
+
+            OmegaConf.update(cfg, key, override.value(), merge=True, force_add=True)
+
+
 def initialize_hydra_config(
     config_dir: str,
     config_name: str,
@@ -63,28 +186,44 @@ def initialize_hydra_config(
     Args:
         config_dir (str): Absolute path to the Hydra config directory.
         config_name (str): Base name of the config file to compose (without `.yaml`).
-        overrides (List[str] | None, optional): Hydra override strings. Defaults to None.
+        overrides (List[str] | None, optional): Hydra override strings, applied on top of the YAML
+            and the referenced sub-configs. Defaults to None.
 
     Returns:
         MainConfig: Partially resolved `MainConfig` instance with defaults applied and the
             estimator dependency graph validated.
 
     Raises:
-        ValueError: If default resolution fails or graph validation detects missing dependencies.
+        NeedleConfigError: If the config file contains an unknown key, a missing required
+            value, an invalid value, or fails Hydra composition (e.g. unknown config group).
+        ValueError: If graph validation detects missing estimator dependencies.
     """
-    with hydra.initialize_config_dir(
-        config_dir=config_dir,
-        version_base=None,
-    ):
-        cfg_as_dict: DictConfig = OmegaConf.merge(
-            OmegaConf.structured(MainConfig),
-            hydra.compose(config_name=config_name, overrides=overrides),
-        )  # type: ignore
-        cfg_as_dict = resolve_defaults(cfg_as_dict, Path(config_dir))
-        OmegaConf.resolve(cfg_as_dict)
-        cfg: MainConfig = cast(MainConfig, cfg_as_dict)
-        validate_graph(cfg)
-        return cfg
+    try:
+        with hydra.initialize_config_dir(
+            config_dir=config_dir,
+            version_base=None,
+        ):
+            # Layers, lowest to highest precedence: schema defaults < group sub-configs < YAML < overrides.
+            # YAML and overrides form the "explicit" layer, which is built first and without schema defaults
+            # so that only keys the user actually set can overwrite the sub-configs.
+            explicit_cfg = hydra.compose(config_name=config_name)
+            OmegaConf.set_struct(explicit_cfg, False)
+            _apply_overrides(explicit_cfg, overrides or [])
+            explicit_cfg = resolve_defaults(explicit_cfg, Path(config_dir))
+            cfg_as_dict: DictConfig = OmegaConf.merge(OmegaConf.structured(MainConfig), explicit_cfg)  # type: ignore
+            OmegaConf.resolve(cfg_as_dict)
+            cfg: MainConfig = cast(MainConfig, cfg_as_dict)
+    except ConfigKeyError as e:
+        raise NeedleConfigError(_describe_config_key_error(e)) from e
+    except MissingMandatoryValue as e:
+        raise NeedleConfigError(_describe_missing_mandatory(e)) from e
+    except ConfigCompositionException as e:
+        raise NeedleConfigError(_describe_composition_error(e, config_name)) from e
+    except OmegaConfBaseException as e:
+        raise NeedleConfigError(_describe_omegaconf_error(e)) from e
+
+    validate_graph(cfg)
+    return cfg
 
 
 def resolve_defaults(
@@ -137,6 +276,12 @@ def resolve_defaults(
     estimators: DictConfig = cfg.get(node, {})
 
     for _, est_cfg in estimators.items():
+        # The explicit layer carries no schema defaults, so `expands` and its fields may be absent
+        if est_cfg.get("expands") is None:
+            est_cfg.expands = {}
+        est_cfg.expands.ensembles = _normalize_expansion(est_cfg.expands.get("ensembles", 1), EnsembleConfig)
+        est_cfg.expands.folds = _normalize_expansion(est_cfg.expands.get("folds", 1), FoldConfig)
+
         for field, group in DEFAULT_GROUPS.items():
             group_member: str = est_cfg.get(field)
 
@@ -153,15 +298,8 @@ def resolve_defaults(
             override_key = f"{field}_override"
             base_cfg = est_cfg.get(override_key)
 
-            if base_cfg:
-                if override_key == "dataset_override":
-                    est_cfg[override_key] = OmegaConf.merge(base_cfg, group_cfg)
-                else:
-                    base_dict = OmegaConf.to_container(base_cfg, resolve=False)
-                    group_dict = OmegaConf.to_container(group_cfg, resolve=False)
-                    est_cfg[override_key] = OmegaConf.create({**base_dict, **group_dict})  # type: ignore
-            else:
-                est_cfg[override_key] = group_cfg
+            # `base_cfg` holds only the keys the user set explicitly, so it wins over the group sub-config
+            est_cfg[override_key] = OmegaConf.merge(group_cfg, base_cfg) if base_cfg else group_cfg
 
     # Mark as resolved to prevent re-resolution
     cfg["_resolved"] = True
@@ -190,9 +328,11 @@ def hydra_check_if_arg_supported(
         logger.debug(f"  {caller.code_context[0].strip()}")  # type: ignore
         return False
 
+    from luigi import Task
+
     cls = hydra.utils.get_class(cfg._target_)
 
-    if issubclass(cls, luigi.Task):
+    if issubclass(cls, Task):
         is_luigi_parameter = hydra_check_if_luigi_parameter_supported(cls, arg_name=arg_name)
     else:
         is_luigi_parameter = False
@@ -201,7 +341,7 @@ def hydra_check_if_arg_supported(
     return (arg_name in sig) or is_luigi_parameter  # check luigi parameters
 
 
-def hydra_check_if_luigi_parameter_supported(task: Type[luigi.Task], arg_name: str) -> bool:
+def hydra_check_if_luigi_parameter_supported(task: Type[Task], arg_name: str) -> bool:
     """Check if an argument is a luigi.Parameter. These are not regular Args, but instead class
     attributes that are set during the requires() and run() methods.
 
@@ -212,8 +352,10 @@ def hydra_check_if_luigi_parameter_supported(task: Type[luigi.Task], arg_name: s
     Returns:
         bool: True if the arg is a valid luigi.Parameter attribute of the Task, False otherwise
     """
+    from luigi import Parameter
+
     for name, var in vars(task).items():
-        if isinstance(var, luigi.Parameter) and (name == arg_name):
+        if isinstance(var, Parameter) and (name == arg_name):
             return True
     else:
         return False
@@ -280,6 +422,10 @@ def check_for_lightning_import_mismatch(cfg: DictConfig) -> None:
         TypeError: If the target class inherits from `pytorch_lightning` instead of
             `lightning.pytorch`.
     """
+    from pytorch_lightning import LightningDataModule as LegacyDataModule
+    from pytorch_lightning import LightningModule as LegacyModule
+    from pytorch_lightning import Trainer as LegacyTrainer
+
     cls = hydra.utils.get_class(cfg._target_)
 
     mro_module_paths = [f"{c.__module__}.{c.__qualname__}" for c in inspect.getmro(cls)]

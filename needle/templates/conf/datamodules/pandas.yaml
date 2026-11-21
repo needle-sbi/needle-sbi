@@ -1,0 +1,2 @@
+_target_: needle.ml.lightning.datamodules.pandas_datamodule.PandasDataModule
+batch_size: 512

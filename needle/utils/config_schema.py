@@ -36,6 +36,24 @@ class DatasetConfig(SerializableDataclass):
 
 
 @dataclass
+class AggregationSpec(SerializableDataclass):
+    """How a set of sibling predictions combine into their parent's prediction.
+
+    `method` is either one of the built-ins "mean", "sum", "best", or a dotted import path to a
+    user-supplied aggregation callable matching `needle.api.aggregation.Aggregator`, resolved by
+    `needle.api.aggregation.aggregate_siblings` (called as `aggregate_siblings(outputs, method=spec.method,
+    metric_key=spec.metric_key)`). There is deliberately no generic `weights` field: a custom
+    callable that needs weights (or anything else) captures it itself rather than routing it
+    through the framework.
+    """
+
+    method: str = "mean"
+    metric_key: Optional[
+        str
+    ] = None  # a `ModelCheckpoint` monitor, e.g. "val_loss": required for "best", passed as `metrics` to any other method
+
+
+@dataclass
 class SystematicConfig(SerializableDataclass):
     """In contrast to the `EstimatorConfig` dataclass, entries here can be inferred from the Asimov
     dataclass, e.g. by adopting the entries from the parent estimator.
@@ -49,19 +67,34 @@ class SystematicConfig(SerializableDataclass):
     model_override: Optional[Any] = None
     trainer: Optional[str] = None
     trainer_override: Optional[Any] = None
+    resources: Optional[dict] = None
 
 
 @dataclass
 class EnsembleConfig(SerializableDataclass):
-    num_ensembles: int = 1
-    aggregation_method: str | None = None
+    """Also accepts a plain int in the config, e.g. `ensembles: 3`, resolved to `num` by
+    `config_utils.resolve_defaults`.
+    """
+
+    num: int = 1
+    aggregation: AggregationSpec = field(default_factory=AggregationSpec)
+
+
+@dataclass
+class FoldConfig(SerializableDataclass):
+    """Also accepts a plain int in the config, e.g. `folds: 5`, resolved to `num` by
+    `config_utils.resolve_defaults`.
+    """
+
+    num: int = 1
+    aggregation: AggregationSpec = field(default_factory=AggregationSpec)
 
 
 @dataclass
 class ExpansionConfig(SerializableDataclass):
-    ensembles: EnsembleConfig = field(default_factory=EnsembleConfig)
+    ensembles: Any = 1  # type: int | EnsembleConfig
     systematics: dict[str, SystematicConfig] = field(default_factory=lambda: {"nominal": SystematicConfig()})
-    folds: int = 1
+    folds: Any = 1  # type: int | FoldConfig
 
 
 @dataclass
@@ -92,6 +125,8 @@ class EstimatorConfig(SerializableDataclass):
     trainer_override: Optional[Any] = None
     expands: ExpansionConfig = field(default_factory=ExpansionConfig)
     requires: Optional[List[str]] = None
+    resources: Optional[dict] = None
+    systematic_aggregation: AggregationSpec = field(default_factory=lambda: AggregationSpec(method="mean"))
 
 
 @dataclass
@@ -99,28 +134,13 @@ class DownstreamTaskConfig(SerializableDataclass):
     requires: Optional[List[str]] = None
     args: Optional[dict[str, Any]] = field(default_factory=dict)
     expands: Optional[dict[str, Any]] = field(default_factory=dict)
-
-
-@dataclass
-class AggregationConfig(SerializableDataclass):
-    """Configuration for model aggregation at each DAG level"""
-
-    fold_method: str = "mean"
-    ensemble_method: str = "mean"
-    systematic_method: str = "mean"
-    estimator_method: str = "sum"
-
-    fold_weights: Optional[List[float]] = None
-    ensemble_weights: Optional[List[float]] = None
-    systematic_weights: Optional[List[float]] = None
-    estimator_weights: Optional[List[float]] = None
+    resources: Optional[dict] = None
 
 
 @dataclass
 class MainConfig(SerializableDataclass):
     estimators: dict[str, EstimatorConfig] = field(default_factory=dict)
     downstream_tasks: Optional[dict[str, DownstreamTaskConfig]] = field(default_factory=dict)
-    aggregation: AggregationConfig = field(default_factory=AggregationConfig)
     results_path: Optional[str] = None
     results_path_downstream: Optional[str] = None
     custom_settings: Any = None
