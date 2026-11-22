@@ -11,8 +11,11 @@ import numpy as np
 
 logger = logging.getLogger("ml")
 
-#: Mapping from fold index to an optional partition size override.
-type PartitionDict = dict[int, Optional[int]]
+#: Half-open ``(start, stop)`` range of event indices, local to one partition.
+type EventRange = tuple[int, int]
+
+#: Mapping from partition id to the event ranges to load from it, or None for the whole partition.
+type PartitionDict = dict[int, Optional[list[EventRange]]]
 
 #: Dask division boundaries expressed as a sorted tuple of integer row offsets.
 type Divisions = tuple[int, ...]
@@ -82,24 +85,21 @@ class KFold:
 
     @property
     def partitions(self) -> PartitionDict:
-        """Dictionary with valid partitions IDs and potential slicing indices
+        """Dictionary with valid partitions IDs and the events to load from each
 
         Returns:
-            PartitionDict: A dict of format `{<partition_id>: <slicing_index>}`.
+            PartitionDict: A dict of format `{<partition_id>: <event_ranges>}`. Partitions that
+                contribute no event are left out.
 
-                The slicing index is one of three cases
+                The event ranges are one of two cases
 
                 - None if the corresponding partition is fully within the current fold. In this
                     case the whole partition should be loaded from disk without slicing.
 
-                - int > 0 if there is an upper cutoff to the local index inside the partitions. If
-                    the partition has length 10k and this slicing_index is 7k, one should slice the
-                    array before computing with `array.partitions[<partition_id>][0:<slicing_index>]`.
-                    This is the case when the fold boundary starts inside this partition.
-
-                - int < 0 if it is a lower cutoff instead. Here one has to slice from below and remove
-                    all events below this threshold
-                    `array.partitions[<partition_id>][<slicing_index>:-1]`.
+                - A list of half-open `(start, stop)` ranges of event indices local to the
+                    partition, when the fold boundary lies inside it. A partition holds two ranges
+                    (its head and its tail) when the validation fold sits in its middle. Pass the
+                    list to :func:`needle.ml.datasets.io.load_partition`.
         """
         return self._partition_dict
 
@@ -139,8 +139,8 @@ class KFold:
             rng (np.random.Generator, optional): A Generator to allow reproducible results with the same seed.
         """
         rng = rng or np.random.default_rng()
-        shuffled = rng.permutation(np.array(list(self._partition_dict.items())))
-        self._partition_dict = dict(shuffled.tolist())  # type: ignore
+        shuffled_ids = rng.permutation(list(self._partition_dict)).tolist()
+        self._partition_dict = {pid: self._partition_dict[pid] for pid in shuffled_ids}
 
     def _kfold_indices(self) -> tuple[PartitionDict, PartitionDict]:
         """Produce training-eval split for partitioned datasets
@@ -161,33 +161,25 @@ class KFold:
 
         fold_start, fold_end = self._fold_boundaries(self.divisions[-1], self.n_folds, self.fold_index)  # as event
 
-        partition_id_of_fold_start = self._find_partition_of_event(self.divisions, fold_start)  # as partition ID
-        partition_id_of_fold_end = self._find_partition_of_event(self.divisions, fold_end)
-
-        keep: dict[int, Optional[int]] = {}
-        drop: dict[int, Optional[int]] = {}
+        keep: PartitionDict = {}
+        drop: PartitionDict = {}
 
         for pid in range(len(self.divisions) - 1):
-            partition_event_start = fold_start - self.divisions[pid]  # local event index
-            partition_event_end = fold_end - self.divisions[pid + 1]
+            partition_start, partition_end = self.divisions[pid], self.divisions[pid + 1]
+            partition_size = partition_end - partition_start
 
-            if pid == partition_id_of_fold_start:
-                if partition_event_start == 0:
-                    drop[pid] = None
-                else:
-                    keep[pid] = partition_event_start
-                    drop[pid] = -partition_event_start
-            elif pid == partition_id_of_fold_end:
-                if partition_event_end == 0:
-                    drop[pid] = None
-                else:
-                    keep[pid] = -partition_event_end
-                    drop[pid] = partition_event_end
+            # Overlap of the fold with this partition, as local event indices
+            overlap_start = max(partition_start, fold_start) - partition_start
+            overlap_end = min(partition_end, fold_end) - partition_start
+
+            if overlap_start >= overlap_end:
+                keep[pid] = None
+            elif (overlap_start, overlap_end) == (0, partition_size):
+                drop[pid] = None
             else:
-                if (self.divisions[pid + 1] < fold_start) or (fold_end < self.divisions[pid]):
-                    keep[pid] = None
-                else:
-                    drop[pid] = None
+                head, tail = (0, overlap_start), (overlap_end, partition_size)
+                drop[pid] = [(overlap_start, overlap_end)]
+                keep[pid] = [event_range for event_range in (head, tail) if event_range[0] < event_range[1]]
 
         return keep, drop
 
@@ -209,22 +201,3 @@ class KFold:
         fold_start = fold_index * fold_size
         fold_end = total_events if fold_index == n_folds - 1 else (fold_index + 1) * fold_size
         return (fold_start, fold_end)
-
-    @staticmethod
-    def _find_partition_of_event(divisions: Divisions, event_index: int) -> int:
-        """Return the partition index that contains the given event index
-
-        Args:
-            divisions (Divisions): A tuple of int representing the cumulative index of the array
-            event_index (int): The event to find inside the divisions of the array
-
-        Returns:
-            int: The partition index where the `event_index` resides.
-
-        Note:
-            Used to find which partitions host the fold boundaries
-        """
-        for i in range(len(divisions) - 1):
-            if divisions[i] <= event_index < divisions[i + 1]:
-                return i
-        return len(divisions) - 2

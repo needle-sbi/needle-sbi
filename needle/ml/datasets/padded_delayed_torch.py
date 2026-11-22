@@ -103,9 +103,9 @@ class PaddedTorchDataset(IterableDataset, PaddedDatasetBase):
                 partition_ids = rng.permutation(partition_ids)
             partitions = {p: None for p in partition_ids}
 
-        for partition_id, slicing_index in partitions.items():
-            features_partition = self.features_queue.load_partition_thread_safe(partition_id, slicing_index)
-            labels_partition = self.labels_queue.load_partition_thread_safe(partition_id, slicing_index)
+        for partition_id, event_ranges in partitions.items():
+            features_partition = self.features_queue.load_partition_thread_safe(partition_id, event_ranges)
+            labels_partition = self.labels_queue.load_partition_thread_safe(partition_id, event_ranges)
 
             features_tensor = self.convert_ak_to_tensor(
                 features_partition.compute(),

@@ -64,9 +64,9 @@ class PaddedDaskDataset(IterableDataset, PaddedDatasetBase):
                 partition_ids = rng.permutation(partition_ids)
             partitions = {p: None for p in partition_ids}
 
-        for partition_id, slicing_index in partitions.items():
-            features_partition = load_partition(self.features_ingestor.array, partition_id, slicing_index)
-            labels_partition = load_partition(self.labels_ingestor.array, partition_id, slicing_index)
+        for partition_id, event_ranges in partitions.items():
+            features_partition = load_partition(self.features_ingestor.array, partition_id, event_ranges)
+            labels_partition = load_partition(self.labels_ingestor.array, partition_id, event_ranges)
 
             features_tensor = self.convert_ak_to_tensor(
                 features_partition.compute(),

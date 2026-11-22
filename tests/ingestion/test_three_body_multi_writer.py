@@ -325,8 +325,8 @@ class TestThreeBodyMultiWriterIngestion:
         )
 
         total = 0
-        for partition_id, slicing_index in kfold.partitions.items():
-            sub_array = queue.load_partition_thread_safe(partition_id, slicing_index).compute()
+        for partition_id, event_ranges in kfold.partitions.items():
+            sub_array = queue.load_partition_thread_safe(partition_id, event_ranges).compute()
             assert len(sub_array) > 0, f"{backend_dir.name}: partition {partition_id} was unexpectedly empty"
             total += len(sub_array)
 
