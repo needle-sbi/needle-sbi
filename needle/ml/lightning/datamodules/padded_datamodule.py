@@ -65,7 +65,7 @@ class PaddedDataModule(L.LightningDataModule):
                 raise ValueError(name)
 
     def train_dataloader(self) -> DataLoader:
-        if self.fold_index and self.n_folds:
+        if self.fold_index is not None and self.n_folds and self.n_folds > 1:
             kfold = KFold(
                 fold_index=self.fold_index,
                 n_folds=self.n_folds,
@@ -90,7 +90,7 @@ class PaddedDataModule(L.LightningDataModule):
         )
 
     def val_dataloader(self) -> DataLoader:
-        if self.fold_index and self.n_folds:
+        if self.fold_index is not None and self.n_folds and self.n_folds > 1:
             kfold = KFold(
                 fold_index=self.fold_index,
                 n_folds=self.n_folds,
