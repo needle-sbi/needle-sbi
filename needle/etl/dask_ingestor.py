@@ -120,7 +120,7 @@ class Ingestor:
         reader_kwargs = reader_kwargs or {}
         self._multi_file_row_group_divisions = multi_file_row_group_divisions
 
-        if format == "parquet" and reader_kwargs.get("split_row_groups") and len(resolve_paths(paths)) > 1:
+        if format == "parquet" and reader_kwargs.get("split_row_groups") and len(self.paths) > 1:
             raise ValueError(
                 "`reader_kwargs={'split_row_groups': True}` combined with multiple input parquet "
                 "files is not supported: the installed dask_awkward version "

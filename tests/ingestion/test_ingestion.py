@@ -84,7 +84,9 @@ def test_parquet_single_file_split_row_groups_has_valid_divisions(tmp_path: Path
     assert ingestor.length == n_rows
 
 
-def _make_multi_row_group_files(tmp_path: Path, n_files: int, n_row_groups_per_file: int, n_rows_per_file: int) -> list[str]:
+def _make_multi_row_group_files(
+    tmp_path: Path, n_files: int, n_row_groups_per_file: int, n_rows_per_file: int
+) -> list[str]:
     paths: list[str] = []
 
     for i in range(n_files):
@@ -181,4 +183,3 @@ def test_inspect_array_raises_on_row_group_divisions_length_mismatch(tmp_path: P
 
     with pytest.raises(ValueError, match="Reconstructed divisions"):
         ingestor._inspect_array(fake_array, str(path))
-

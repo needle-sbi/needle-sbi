@@ -57,7 +57,10 @@ import awkward as ak
 import pytest
 
 from needle.etl.array import are_divisions_valid, brute_force_length
-from needle.etl.conversion import _discover_three_body_decay_labels, load_three_body_decay_awkward_array
+from needle.etl.conversion import (
+    _discover_three_body_decay_labels,
+    load_three_body_decay_awkward_array,
+)
 from needle.etl.dask_ingestor import Ingestor
 from needle.ml.datasets.io import PartitionQueue
 from needle.ml.datasets.kfold import KFold

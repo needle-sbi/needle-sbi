@@ -5,7 +5,10 @@ from typing import Callable
 import numpy as np
 import pytest
 
-from needle.etl.conversion import THREE_BODY_DECAY_TRUTH_SUFFIXES, convert_numpy_to_parquet
+from needle.etl.conversion import (
+    THREE_BODY_DECAY_TRUTH_SUFFIXES,
+    convert_numpy_to_parquet,
+)
 from needle.etl.dask_ingestor import Ingestor
 
 
@@ -70,9 +73,11 @@ def test_convert_numpy_to_parquet_basic(make_three_body_decay_numpy: Callable, t
     ingestor = Ingestor(paths[0])
     assert ingestor.length == 30
 
-    expected_fields = {
-        f"particle_{p}.{c}" for p in (1, 2, 3) for c in ("E", "px", "py", "pz")
-    } | {"label"} | set(THREE_BODY_DECAY_TRUTH_SUFFIXES)
+    expected_fields = (
+        {f"particle_{p}.{c}" for p in (1, 2, 3) for c in ("E", "px", "py", "pz")}
+        | {"label"}
+        | set(THREE_BODY_DECAY_TRUTH_SUFFIXES)
+    )
     assert set(ingestor.fields) == expected_fields
 
     array = ingestor.array.compute()
@@ -97,9 +102,7 @@ def test_convert_numpy_to_parquet_without_optional_truth_arrays(
     assert not (output_dir / "threebodydecay_meta_0.json").exists()
 
 
-def test_convert_numpy_to_parquet_discovers_all_labels(
-    make_three_body_decay_numpy: Callable, tmp_path: Path
-) -> None:
+def test_convert_numpy_to_parquet_discovers_all_labels(make_three_body_decay_numpy: Callable, tmp_path: Path) -> None:
     input_dir = tmp_path / "numpy_input"
     make_three_body_decay_numpy(label="0", n_events=10, input_dir=input_dir)
     make_three_body_decay_numpy(label="1", n_events=12, input_dir=input_dir)
