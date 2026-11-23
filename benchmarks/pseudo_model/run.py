@@ -38,9 +38,10 @@ def _estimator(execution: str) -> Callable[[Path, str], Call]:
     return build
 
 
-def _pseudo(execution: str) -> Callable[[Path, str], Call]:
+def _pseudo(execution: str, all_devices: bool = False) -> Callable[[Path, str], Call]:
     def build(path: Path, device: str) -> Call:
-        model = PseudoModel(path, device=device, execution=execution)  # type: ignore[arg-type]
+        devices = torch.cuda.device_count() if all_devices and device.startswith("cuda") else None
+        model = PseudoModel(path, device=device, execution=execution, devices=devices)  # type: ignore[arg-type]
         return lambda x: model(x, return_std=True)  # type: ignore[return-value]
 
     return build
@@ -54,6 +55,7 @@ STRATEGIES: Dict[str, Callable[[Path, str], Call]] = {
     "pseudo_sequential": _pseudo("sequential"),
     "pseudo_vectorized": _pseudo("vectorized"),
     "pseudo_auto": _pseudo("auto"),
+    "pseudo_auto_multigpu": _pseudo("auto", all_devices=True),  # every visible GPU
 }
 
 

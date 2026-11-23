@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union, get_args
 
 import torch
@@ -25,7 +26,7 @@ import torch.nn as nn
 from torch.func import functional_call, vmap
 
 from needle.api.aggregation import aggregate_siblings
-from needle.api.eval import Estimator, _Node, load_leaf_model
+from needle.api.eval import Estimator, _Node, _resolve_devices, load_leaf_model
 from needle.api.graph import DAG, EstimatorNode, Leaf, read_dag
 from needle.utils.config_schema import AggregationSpec
 from needle.utils.config_utils import merge_systematic_config
@@ -258,6 +259,73 @@ class _Group(nn.Module):
         return "auto (" + "; ".join(parts) + ")"
 
 
+class _ShardedGroup(nn.Module):
+    """A group whose members are split into contiguous shards, one per device.
+
+    Every shard is an ordinary `_Group` living on its own device and choosing its own strategy. A call
+    copies the inputs to each device, evaluates the shards concurrently (one thread per extra device;
+    the first shard runs in the calling thread) and gathers the outputs on the first shard's device
+    in the original member order.
+
+    This helps when a single device is already saturated by the work, i.e. large batches of large
+    networks. For small workloads the copies and threads cost more than they save.
+    """
+
+    def __init__(
+        self, keys: List[str], models: List[nn.Module], execution: Execution, chunk_size: Optional[int], n_shards: int
+    ) -> None:
+        super().__init__()
+        self.keys = keys
+        bounds = [round(i * len(keys) / n_shards) for i in range(n_shards + 1)]
+        self.shards = nn.ModuleList(
+            _Group(keys[low:high], models[low:high], execution, chunk_size) for low, high in zip(bounds, bounds[1:])
+        )
+        self._pool: Optional[ThreadPoolExecutor] = None
+
+    def __len__(self) -> int:
+        return len(self.keys)
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_pool"] = None  # threads are neither copyable nor picklable; recreated on demand
+        return state
+
+    @property
+    def template(self) -> nn.Module:
+        return self.shards[0].template  # type: ignore[union-attr,return-value]
+
+    def place(self, devices: Sequence[torch.device]) -> None:
+        """Move shard ``i`` to ``devices[i]``."""
+        for shard, device in zip(self.shards, devices):
+            shard.to(device)
+
+    @staticmethod
+    def _run(shard: _Group, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> torch.Tensor:
+        device = shard._stacked_0.device  # type: ignore[union-attr]
+
+        def move(value: Any) -> Any:
+            return value.to(device, non_blocking=True) if isinstance(value, torch.Tensor) else value
+
+        with torch.no_grad():  # grad mode is thread-local, so it is set again in every worker
+            return shard(*(move(arg) for arg in args), **{name: move(value) for name, value in kwargs.items()})
+
+    def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=len(self.shards) - 1, thread_name_prefix="needle-shard")
+
+        first, *others = self.shards
+        futures = [self._pool.submit(self._run, shard, args, kwargs) for shard in others]  # type: ignore[arg-type]
+        output = self._run(first, args, kwargs)  # type: ignore[arg-type]
+        return torch.cat([output, *(future.result().to(output.device, non_blocking=True) for future in futures)], dim=0)
+
+    def describe(self) -> str:
+        parts = []
+        for shard in self.shards:
+            assert isinstance(shard, _Group)
+            parts.append(f"{shard._stacked_0.device}: {len(shard)} via {shard.describe()}")  # type: ignore[union-attr]
+        return " | ".join(parts)
+
+
 def _check_metric(scores: Dict[str, torch.Tensor], spec: AggregationSpec, n_siblings: int) -> Optional[torch.Tensor]:
     """The score tensor `spec` compares, validated like `Estimator._sibling_metrics`."""
     if n_siblings == 1 or (spec.metric_key is None and spec.method != "best"):
@@ -328,6 +396,10 @@ class PseudoModel(nn.Module):
             other estimator requires.
         device: Where the weights live and inputs are moved to. Defaults to the current accelerator,
             or the CPU.
+        devices: Spread every group over several devices: a number of accelerators (starting from
+            `device`) or an explicit list, whose first entry is where inputs go and outputs come back
+            to. Pays off for large batches of large networks, where one device is saturated. A later
+            ``.to(device)`` gathers everything on that one device again.
         execution: How the members of a group are evaluated. "vectorized" uses one `torch.vmap` call
             per group and raises if a model does not support it. "sequential" evaluates one member at
             a time. "auto" (default) measures both on the first call of each batch-size bucket and
@@ -361,6 +433,7 @@ class PseudoModel(nn.Module):
         root: Optional[str] = None,
         chunk_size: Optional[int] = None,
         snapshot_file: str = "dag_snapshot.json",
+        devices: Optional[Union[int, Sequence[Union[str, torch.device]]]] = None,
     ) -> None:
         super().__init__()
 
@@ -372,17 +445,24 @@ class PseudoModel(nn.Module):
         self.root = root
         self._outputs = self._select(estimators)
 
+        if devices is None or isinstance(devices, int):
+            placement = _resolve_devices(str(device) if device is not None else None, devices or 1)
+        else:
+            placement = [torch.device(d) for d in devices]
+            if not placement:
+                raise ValueError("`devices` must name at least one device")
+
         self.groups = nn.ModuleList()
         # estimator -> one (group index, position in group) per leaf, in `EstimatorNode.leaves` order
         self._slots: Dict[str, List[Tuple[int, int]]] = {}
         self._scores: Dict[str, List[Dict[str, float]]] = {}
-        self._compile(chunk_size)
+        self._compile(chunk_size, len(placement))
 
-        if device is None:
-            accelerator = torch.accelerator.current_accelerator() if torch.accelerator.is_available() else None
-            device = accelerator if accelerator is not None else "cpu"
+        self.to(placement[0])
+        for group in self.groups:
+            if isinstance(group, _ShardedGroup):
+                group.place(placement)
 
-        self.to(device)
         super().train(False)
 
     def _select(self, estimators: Optional[Union[str, Sequence[str]]]) -> List[str]:
@@ -396,7 +476,7 @@ class PseudoModel(nn.Module):
 
         return names
 
-    def _compile(self, chunk_size: Optional[int]) -> None:
+    def _compile(self, chunk_size: Optional[int], n_devices: int) -> None:
         cpu = torch.device("cpu")
         members: Dict[Tuple[Any, ...], List[Tuple[Leaf, nn.Module]]] = {}
         location: Dict[str, Tuple[Tuple[Any, ...], int]] = {}
@@ -420,9 +500,12 @@ class PseudoModel(nn.Module):
 
         group_index = {fingerprint: i for i, fingerprint in enumerate(members)}
         for group in members.values():
-            self.groups.append(
-                _Group([leaf.key for leaf, _ in group], [model for _, model in group], self.execution, chunk_size)
-            )
+            keys, models = [leaf.key for leaf, _ in group], [model for _, model in group]
+            n_shards = min(n_devices, len(models))
+            if n_shards > 1:
+                self.groups.append(_ShardedGroup(keys, models, self.execution, chunk_size, n_shards))
+            else:
+                self.groups.append(_Group(keys, models, self.execution, chunk_size))
 
         for name in self._outputs:
             self._slots[name] = [
@@ -454,7 +537,7 @@ class PseudoModel(nn.Module):
         lines = [f"PseudoModel({self.dag.results_path}) on {self.device}, execution={self.execution!r}"]
 
         for i, group in enumerate(self.groups):
-            assert isinstance(group, _Group)
+            assert isinstance(group, (_Group, _ShardedGroup))
             n_params = sum(p.numel() for p in group.template.parameters())
             lines.append(
                 f"  group {i}: {len(group)} x {type(group.template).__name__} "
@@ -638,6 +721,7 @@ def load(
     execution: Execution = "auto",
     root: Optional[str] = None,
     chunk_size: Optional[int] = None,
+    devices: Optional[Union[int, Sequence[Union[str, torch.device]]]] = None,
 ) -> PseudoModel:
     """Load a finished run as a single model. See `PseudoModel` for the arguments.
 
@@ -645,9 +729,16 @@ def load(
         >>> import needle
         >>> model = needle.load("runs/my_run")
         >>> y = model(x)
+        >>> model = needle.load("runs/my_run", devices=2)   # spread over two accelerators
     """
     return PseudoModel(
-        results_path, estimators=estimator, device=device, execution=execution, root=root, chunk_size=chunk_size
+        results_path,
+        estimators=estimator,
+        device=device,
+        execution=execution,
+        root=root,
+        chunk_size=chunk_size,
+        devices=devices,
     )
 
 

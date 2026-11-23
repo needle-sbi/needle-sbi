@@ -20,7 +20,7 @@ import torch.nn as nn
 import needle
 from needle.api.eval import Estimator
 from needle.api.graph import read_dag
-from needle.api.pseudo_model import PseudoModel, _fingerprint, _Group
+from needle.api.pseudo_model import PseudoModel, _fingerprint, _Group, _ShardedGroup
 from needle.utils.config_schema import MainConfig
 from needle.utils.config_utils import hydra_instantiate, merge_systematic_config
 
@@ -328,6 +328,30 @@ class TestPseudoModel:
         assert not out.requires_grad
         assert all(not module.training for module in model.groups.modules())
         assert model(torch.zeros(0, _n_features(config))).shape == (0, 1)
+
+    @pytest.mark.parametrize("execution", ["auto", "vectorized", "sequential"])
+    def test_sharding_over_devices_matches_a_single_device(
+        self, run_dir: Tuple[Path, MainConfig], execution: str
+    ) -> None:
+        path, config = run_dir
+        x = torch.rand(5, _n_features(config), requires_grad=True)
+        single = needle.load(path, estimator="model_A", device="cpu", execution=execution)
+        sharded = needle.load(path, estimator="model_A", devices=["cpu", "cpu", "cpu"], execution=execution)
+        group = sharded.groups[0]
+        assert isinstance(group, _ShardedGroup) and [len(shard) for shard in group.shards] == [1, 2, 1]
+        mean, std = sharded(x, return_std=True)
+        reference_mean, reference_std = single(x, return_std=True)
+        assert torch.allclose(mean, reference_mean, atol=1e-6) and torch.allclose(std, reference_std, atol=1e-6)
+        assert torch.allclose(sharded.members(x), single.members(x), atol=1e-6)  # member order is kept
+        assert not mean.requires_grad  # worker threads also run without gradients
+        assert "cpu: 2 via" in sharded.plan
+        assert torch.allclose(sharded["model_A"](x), reference_mean, atol=1e-6)  # views survive the thread pool
+
+    def test_more_devices_than_members_uses_fewer_shards(self, run_dir: Tuple[Path, MainConfig]) -> None:
+        path, config = run_dir
+        model = needle.load(path, estimator="model_B", devices=["cpu"] * 4)  # model_B has a single leaf
+        assert isinstance(model.groups[0], _Group)
+        assert model(torch.rand(2, _n_features(config, "model_B"))).shape[0] == 2
 
     def test_unknown_names_raise(self, run_dir: Tuple[Path, MainConfig]) -> None:
         path, _ = run_dir
