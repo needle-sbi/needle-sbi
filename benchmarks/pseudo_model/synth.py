@@ -18,7 +18,7 @@ from benchmarks.pseudo_model.models import MLPModule
 from needle.api.config import load_config
 
 ESTIMATOR = "bench"
-_CONF = Path(__file__).parent / "conf" / "config.yaml"
+_CONF = Path(__file__).parent / "conf_bench" / "config.yaml"  # not "conf/": that name is git-ignored
 
 
 def write_run(
