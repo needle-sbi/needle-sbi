@@ -53,6 +53,7 @@ STRATEGIES: Dict[str, Callable[[Path, str], Call]] = {
     "estimator_vectorized": _estimator("vectorized"),
     "pseudo_sequential": _pseudo("sequential"),
     "pseudo_vectorized": _pseudo("vectorized"),
+    "pseudo_auto": _pseudo("auto"),
 }
 
 
@@ -167,11 +168,14 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, default=Path(tempfile.gettempdir()), help="Scratch for synthetic runs")
     parser.add_argument("--shard", type=int, default=0, help="Run jobs with job_id %% total-shards == shard")
     parser.add_argument("--total-shards", type=int, default=1)
+    parser.add_argument("--strategies", nargs="+", choices=sorted(STRATEGIES), help="Override the grid's strategies")
     parser.add_argument("--max-jobs", type=int, default=None, help="Stop after this many jobs (smoke tests)")
     parser.add_argument("--force", action="store_true", help="Re-run jobs whose result file exists")
     args = parser.parse_args()
 
     grid = load_grid(args.grid)
+    if args.strategies:
+        grid["strategies"] = args.strategies
     jobs = [job for job in expand(grid) if job["job_id"] % args.total_shards == args.shard]
     if args.max_jobs is not None:
         jobs = jobs[: args.max_jobs]

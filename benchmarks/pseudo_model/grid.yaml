@@ -24,6 +24,7 @@ strategies:
   - estimator_vectorized
   - pseudo_sequential
   - pseudo_vectorized
+  - pseudo_auto
 
 benchmark:
   warmup_iterations: 3

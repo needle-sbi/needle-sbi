@@ -183,6 +183,29 @@ class TestGroup:
         expected = torch.stack([m(x, scale) for m in models])
         assert torch.allclose(_Group(list("abc"), models, "vectorized", None)(x, scale), expected, atol=1e-6)
 
+    def test_auto_calibrates_once_per_batch_size_bucket(self) -> None:
+        models = [nn.Linear(3, 2).eval() for _ in range(6)]
+        group = _Group(list("abcdef"), models, "auto", None)
+        for batch_size in (4, 5, 300):
+            x = torch.rand(batch_size, 3)
+            expected = torch.stack([m(x) for m in models])
+            assert torch.allclose(group(x), expected, atol=1e-6)  # the calibrating call
+            assert torch.allclose(group(x), expected, atol=1e-6)  # the cached choice
+        assert sorted(group._choices) == [3, 9]  # 4 and 5 share a bucket
+        assert all(strategy in ("vmap", "loop") for strategy, _ in group._choices.values())
+        assert "batch 4-7" in group.describe()
+
+    def test_loop_members_share_the_stacked_weights(self) -> None:
+        models = [nn.Sequential(nn.Linear(3, 3), nn.BatchNorm1d(3)).eval() for _ in range(3)]
+        models[1][1].running_mean.fill_(2.0)
+        group = _Group(list("abc"), models, "sequential", None)
+        x = torch.rand(4, 3)
+        assert torch.allclose(group(x), torch.stack([m(x) for m in models]), atol=1e-6)
+        member = group._members()[1]
+        assert member[0].weight.data_ptr() == group._stacked()["0.weight"][1].data_ptr()
+        group.double()  # rebuilds the members from the converted stack
+        assert group(x.double()).dtype == torch.float64
+
     def test_stacked_weights_follow_the_module(self) -> None:
         group = _Group(["a", "b"], [nn.Linear(3, 2).eval() for _ in range(2)], "auto", None).double()
         assert group(torch.rand(4, 3, dtype=torch.float64)).dtype == torch.float64

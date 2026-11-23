@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import math
+import time
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union, get_args
 
 import torch
@@ -36,6 +37,10 @@ Execution = Literal["auto", "vectorized", "sequential"]
 _EXECUTIONS = get_args(Execution)
 _BUILTIN_METHODS = ("mean", "sum", "best")
 _SIMPLE_TYPES = (bool, int, float, str, type(None))
+
+_N_PROBE = 4  # members used to time the loop and to measure vmap memory during calibration
+_MEMORY_FRACTION = 0.5  # share of the free device memory one vmap chunk may use
+_VMAP_MARGIN = 0.9  # vmap must beat the loop by this factor to be chosen: on a tie the loop needs less memory
 
 Output = Union[torch.Tensor, Dict[str, torch.Tensor]]
 
@@ -65,6 +70,17 @@ class _Group(nn.Module):
     differs between members (e.g. BatchNorm running statistics), is stacked along a new leading axis
     and registered as a non-persistent buffer, so `.to()` moves it with the module. Buffers that are
     equal across members stay on the template and are shared.
+
+    The members can be evaluated in two ways:
+
+    - "vmap": one `torch.vmap` call over the stacked weights (optionally in chunks of members). Wins
+      when the per-member work is small, so that call overhead dominates.
+    - "loop": one ordinary module call per member. The member modules are views into the stacked
+      weights, so they cost no extra memory. Wins when a single member already keeps the device
+      busy, where "vmap" only adds memory.
+
+    With ``execution="auto"`` the group measures both on the first call of each batch-size bucket
+    (powers of two) and keeps the faster one for that bucket; see `_calibrate`.
     """
 
     def __init__(self, keys: List[str], models: List[nn.Module], execution: Execution, chunk_size: Optional[int]):
@@ -73,7 +89,10 @@ class _Group(nn.Module):
         self.execution = execution
         self.chunk_size = chunk_size
         self.template = models[0]
-        self._use_vmap = execution != "sequential" and (len(models) > 1 or execution == "vectorized")
+        self.strategy = "vmap" if execution == "vectorized" else "loop"  # the strategy of the latest call
+        self._vmap_supported = True
+        self._choices: Dict[int, Tuple[str, Optional[int]]] = {}  # batch-size bucket -> (strategy, chunk size)
+        self._member_modules: Optional[List[nn.Module]] = None
 
         tensors = [dict(model.named_parameters()) for model in models]
         template_buffers = dict(models[0].named_buffers())
@@ -90,46 +109,153 @@ class _Group(nn.Module):
     def __len__(self) -> int:
         return len(self.keys)
 
-    @property
-    def strategy(self) -> str:
-        return "vmap" if self._use_vmap else "loop"
+    def _apply(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        # `.to()` / `.double()` replace the stacked tensors, so the member views must be rebuilt.
+        self._member_modules = None
+        return super()._apply(fn, *args, **kwargs)
 
     def _stacked(self) -> Dict[str, torch.Tensor]:
         return {name: getattr(self, f"_stacked_{i}") for i, name in enumerate(self._names)}
 
-    def _loop(self, stacked: Dict[str, torch.Tensor], args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> torch.Tensor:
-        return torch.stack(
-            [
-                functional_call(self.template, {name: t[i] for name, t in stacked.items()}, args, kwargs)
-                for i in range(len(self))
-            ],
-            dim=0,
-        )
+    def _members(self) -> List[nn.Module]:
+        """One module per member whose weights are views into the stacked tensors."""
+        if self._member_modules is None:
+            members = []
+            for index in range(len(self)):
+                member = copy.deepcopy(self.template)
+                for name, stacked in self._stacked().items():
+                    path, _, attribute = name.rpartition(".")
+                    owner = member.get_submodule(path) if path else member
+                    if attribute in owner._parameters:
+                        owner._parameters[attribute] = nn.Parameter(stacked[index], requires_grad=False)
+                    else:
+                        owner._buffers[attribute] = stacked[index]
+                members.append(member)
+            self._member_modules = members
 
-    def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
-        """Outputs of every member, stacked: ``[n_members, ...]``."""
+        return self._member_modules
+
+    def _loop(self, args: Tuple[Any, ...], kwargs: Dict[str, Any], count: Optional[int] = None) -> torch.Tensor:
+        return torch.stack([member(*args, **kwargs) for member in self._members()[:count]], dim=0)
+
+    def _vmap(
+        self,
+        args: Tuple[Any, ...],
+        kwargs: Dict[str, Any],
+        chunk_size: Optional[int],
+        count: Optional[int] = None,
+    ) -> torch.Tensor:
         stacked = self._stacked()
-
-        if not self._use_vmap:
-            return self._loop(stacked, args, kwargs)
+        if count is not None:
+            stacked = {name: tensor[:count] for name, tensor in stacked.items()}
 
         def member(tensors: Dict[str, torch.Tensor], *member_args: Any) -> torch.Tensor:
             return functional_call(self.template, tensors, member_args, kwargs)
 
-        batched = vmap(member, in_dims=(0,) + (None,) * len(args), chunk_size=self.chunk_size)
+        return vmap(member, in_dims=(0,) + (None,) * len(args), chunk_size=chunk_size)(stacked, *args)
 
-        if self.execution == "vectorized":
-            return batched(stacked, *args)
+    @staticmethod
+    def _batch_size(args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> int:
+        for value in (*args, *kwargs.values()):
+            if isinstance(value, torch.Tensor) and value.dim() > 0:
+                return value.shape[0]
+        return 0
+
+    def _calibrate(self, bucket: int, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> torch.Tensor:
+        """Choose "vmap" or "loop" for this batch-size bucket by timing both on the real input.
+
+        The loop is timed on a few members and scaled, since its cost per member is constant. "vmap"
+        is first probed on a few members to measure its memory per member, which sets a chunk size
+        that fits the free device memory, and is then timed on the whole group. The result of the
+        chosen strategy is returned, so the calibrating call is an ordinary (slower) call.
+        """
+        device = self._stacked_0.device  # type: ignore[union-attr]
+        on_cuda = device.type == "cuda"
+
+        def timed(function: Any) -> Tuple[float, torch.Tensor]:
+            function()  # warm-up
+            if on_cuda:
+                torch.cuda.synchronize(device)
+            start = time.perf_counter()
+            output = function()
+            if on_cuda:
+                torch.cuda.synchronize(device)
+            return time.perf_counter() - start, output
+
+        n_probe = min(len(self), _N_PROBE)
+        loop_time, _ = timed(lambda: self._loop(args, kwargs, n_probe))
+        loop_time *= len(self) / n_probe
 
         try:
-            return batched(stacked, *args)
+            chunk_size = self.chunk_size
+            if on_cuda:
+                torch.cuda.synchronize(device)
+                before = torch.cuda.memory_allocated(device)
+                torch.cuda.reset_peak_memory_stats(device)
+                self._vmap(args, kwargs, None, n_probe)
+                torch.cuda.synchronize(device)
+                per_member = max(torch.cuda.max_memory_allocated(device) - before, 1) / n_probe
+                free = torch.cuda.mem_get_info(device)[0]
+                available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+                chunk_size = min(chunk_size or len(self), max(1, int(_MEMORY_FRACTION * available / per_member)))
+
+            if chunk_size is not None and chunk_size >= len(self):
+                chunk_size = None
+
+            vmap_time, output = timed(lambda: self._vmap(args, kwargs, chunk_size))
+        except torch.OutOfMemoryError:
+            if on_cuda:
+                torch.cuda.empty_cache()
+            vmap_time, output = math.inf, None
         except Exception as exc:  # vmap support depends on the model's operations
             logger.warning(
                 f"Group of {len(self)} x {type(self.template).__name__} cannot be vectorised ({exc}); "
                 f"evaluating its members one at a time instead."
             )
-            self._use_vmap = False
-            return self._loop(stacked, args, kwargs)
+            self._vmap_supported = False
+            self.strategy = "loop"
+            return self._loop(args, kwargs)
+
+        if output is not None and vmap_time < _VMAP_MARGIN * loop_time:
+            self._choices[bucket] = ("vmap", chunk_size)
+            self.strategy = "vmap"
+            return output
+
+        self._choices[bucket] = ("loop", None)
+        self.strategy = "loop"
+        return self._loop(args, kwargs)
+
+    def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+        """Outputs of every member, stacked: ``[n_members, ...]``."""
+        if self.execution == "vectorized":
+            return self._vmap(args, kwargs, self.chunk_size)
+
+        batch_size = self._batch_size(args, kwargs)
+        if self.execution == "sequential" or len(self) == 1 or not self._vmap_supported or batch_size == 0:
+            self.strategy = "loop"
+            return self._loop(args, kwargs)
+
+        bucket = batch_size.bit_length()
+        choice = self._choices.get(bucket)
+        if choice is None:
+            return self._calibrate(bucket, args, kwargs)
+
+        self.strategy, chunk_size = choice
+        return self._vmap(args, kwargs, chunk_size) if self.strategy == "vmap" else self._loop(args, kwargs)
+
+    def describe(self) -> str:
+        """How this group is evaluated, for `PseudoModel.plan`."""
+        if self.execution != "auto" or len(self) == 1 or not self._vmap_supported:
+            return self.strategy
+        if not self._choices:
+            return "auto (not calibrated yet)"
+
+        parts = []
+        for bucket, (strategy, chunk_size) in sorted(self._choices.items()):
+            low, high = 1 << (bucket - 1), (1 << bucket) - 1
+            chunk = f", chunks of {chunk_size}" if chunk_size else ""
+            parts.append(f"batch {low}-{high}: {strategy}{chunk}")
+        return "auto (" + "; ".join(parts) + ")"
 
 
 def _check_metric(scores: Dict[str, torch.Tensor], spec: AggregationSpec, n_siblings: int) -> Optional[torch.Tensor]:
@@ -204,12 +330,14 @@ class PseudoModel(nn.Module):
             or the CPU.
         execution: How the members of a group are evaluated. "vectorized" uses one `torch.vmap` call
             per group and raises if a model does not support it. "sequential" evaluates one member at
-            a time. "auto" (default) vectorises groups of two or more and falls back to sequential for
-            a group whose model `torch.vmap` cannot handle.
+            a time. "auto" (default) measures both on the first call of each batch-size bucket and
+            keeps the faster one, chunking the vectorised call to fit the free device memory; a group
+            whose model `torch.vmap` cannot handle is evaluated sequentially.
         root: Aggregation method ("mean", "sum" or a dotted path, as in `AggregationSpec.method`)
             combining several returned estimators into one tensor. Without it, several estimators are
             returned as a ``{name: tensor}`` dict.
-        chunk_size: Evaluate at most this many members of a group at once, to bound memory.
+        chunk_size: Vectorise at most this many members of a group at once, to bound memory. "auto"
+            lowers it further if the free device memory requires.
 
     Examples:
         >>> import needle
@@ -330,7 +458,7 @@ class PseudoModel(nn.Module):
             n_params = sum(p.numel() for p in group.template.parameters())
             lines.append(
                 f"  group {i}: {len(group)} x {type(group.template).__name__} "
-                f"({n_params:,} parameters each) via {group.strategy}"
+                f"({n_params:,} parameters each) via {group.describe()}"
             )
 
         for name in self._outputs:
