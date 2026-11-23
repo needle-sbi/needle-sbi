@@ -482,3 +482,13 @@ class TestEstimatorEndToEnd:
 
         with pytest.raises(ValueError, match="No systematics matched"):
             model(x, systematics_keys=["does_not_exist"])
+
+        # The compiled pseudo-model reads the same run (b2luigi allows one `process` call per
+        # session, so it shares this test's training) and must agree with the Estimator.
+        from needle.api.pseudo_model import load
+
+        pseudo_model = load(tmp_path, estimator=estimator_name, device=str(model.device))
+        pseudo_mean, pseudo_std = pseudo_model(x, return_std=True)
+        assert torch.allclose(pseudo_mean, mean, atol=1e-5) and torch.allclose(pseudo_std, std, atol=1e-5)
+        assert pseudo_model.members(x).shape == (1, 2, 2, 5, 1)
+        assert load(tmp_path, device="cpu").estimators == ["model_B"]

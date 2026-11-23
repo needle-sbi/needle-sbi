@@ -1,0 +1,529 @@
+"""A whole finished run as one `nn.Module`.
+
+`PseudoModel` compiles the `DAG` read by `needle.api.graph.read_dag` into an execution plan:
+
+1. Every leaf checkpoint is loaded and fingerprinted (class structure, parameter and buffer shapes).
+2. Leaves with the same fingerprint form a `_Group`, whatever estimator, systematic, ensemble or fold
+   they belong to. A group keeps one template module and the members' weights stacked along a new
+   leading axis, and evaluates all members in a single `torch.vmap` call.
+3. Each estimator's leaf outputs are laid out as one ``[systematic, ensemble, fold, ...]`` tensor and
+   aggregated by reducing those axes. Estimators that are not rectangular, or that use a custom
+   aggregation callable, are aggregated by walking the tree with `aggregate_siblings` instead.
+
+Use `needle.load` to build one.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union, get_args
+
+import torch
+import torch.nn as nn
+from torch.func import functional_call, vmap
+
+from needle.api.aggregation import aggregate_siblings
+from needle.api.eval import Estimator, _Node, load_leaf_model
+from needle.api.graph import DAG, EstimatorNode, Leaf, read_dag
+from needle.utils.config_schema import AggregationSpec
+from needle.utils.config_utils import merge_systematic_config
+from needle.utils.logging import ColorFormatter
+
+logger = ColorFormatter.get_logger("pseudo_model")
+
+Execution = Literal["auto", "vectorized", "sequential"]
+_EXECUTIONS = get_args(Execution)
+_BUILTIN_METHODS = ("mean", "sum", "best")
+_SIMPLE_TYPES = (bool, int, float, str, type(None))
+
+Output = Union[torch.Tensor, Dict[str, torch.Tensor]]
+
+
+def _fingerprint(model: nn.Module) -> Tuple[Any, ...]:
+    """What two models must share to be evaluated as one batched model: the same module tree and
+    plain attributes (activation choices, dropout rates, ...) and the same parameter/buffer layout.
+    """
+    modules = tuple(
+        (
+            name,
+            type(module).__module__,
+            type(module).__qualname__,
+            tuple(sorted((k, repr(v)) for k, v in vars(module).items() if isinstance(v, _SIMPLE_TYPES))),
+        )
+        for name, module in model.named_modules()
+    )
+    parameters = tuple((name, tuple(p.shape), str(p.dtype)) for name, p in model.named_parameters())
+    buffers = tuple((name, tuple(b.shape), str(b.dtype)) for name, b in model.named_buffers())
+    return modules, parameters, buffers
+
+
+class _Group(nn.Module):
+    """Structurally identical models evaluated together.
+
+    The first member is kept as the template module. Every parameter, and every buffer whose value
+    differs between members (e.g. BatchNorm running statistics), is stacked along a new leading axis
+    and registered as a non-persistent buffer, so `.to()` moves it with the module. Buffers that are
+    equal across members stay on the template and are shared.
+    """
+
+    def __init__(self, keys: List[str], models: List[nn.Module], execution: Execution, chunk_size: Optional[int]):
+        super().__init__()
+        self.keys = keys
+        self.execution = execution
+        self.chunk_size = chunk_size
+        self.template = models[0]
+        self._use_vmap = execution != "sequential" and (len(models) > 1 or execution == "vectorized")
+
+        tensors = [dict(model.named_parameters()) for model in models]
+        template_buffers = dict(models[0].named_buffers())
+        for name, value in template_buffers.items():
+            if any(not torch.equal(dict(model.named_buffers())[name], value) for model in models[1:]):
+                for model_tensors, model in zip(tensors, models):
+                    model_tensors[name] = dict(model.named_buffers())[name]
+
+        self._names = list(tensors[0])
+        for i, name in enumerate(self._names):
+            stacked = torch.stack([t[name].detach() for t in tensors], dim=0)
+            self.register_buffer(f"_stacked_{i}", stacked, persistent=False)
+
+    def __len__(self) -> int:
+        return len(self.keys)
+
+    @property
+    def strategy(self) -> str:
+        return "vmap" if self._use_vmap else "loop"
+
+    def _stacked(self) -> Dict[str, torch.Tensor]:
+        return {name: getattr(self, f"_stacked_{i}") for i, name in enumerate(self._names)}
+
+    def _loop(self, stacked: Dict[str, torch.Tensor], args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> torch.Tensor:
+        return torch.stack(
+            [
+                functional_call(self.template, {name: t[i] for name, t in stacked.items()}, args, kwargs)
+                for i in range(len(self))
+            ],
+            dim=0,
+        )
+
+    def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+        """Outputs of every member, stacked: ``[n_members, ...]``."""
+        stacked = self._stacked()
+
+        if not self._use_vmap:
+            return self._loop(stacked, args, kwargs)
+
+        def member(tensors: Dict[str, torch.Tensor], *member_args: Any) -> torch.Tensor:
+            return functional_call(self.template, tensors, member_args, kwargs)
+
+        batched = vmap(member, in_dims=(0,) + (None,) * len(args), chunk_size=self.chunk_size)
+
+        if self.execution == "vectorized":
+            return batched(stacked, *args)
+
+        try:
+            return batched(stacked, *args)
+        except Exception as exc:  # vmap support depends on the model's operations
+            logger.warning(
+                f"Group of {len(self)} x {type(self.template).__name__} cannot be vectorised ({exc}); "
+                f"evaluating its members one at a time instead."
+            )
+            self._use_vmap = False
+            return self._loop(stacked, args, kwargs)
+
+
+def _check_metric(scores: Dict[str, torch.Tensor], spec: AggregationSpec, n_siblings: int) -> Optional[torch.Tensor]:
+    """The score tensor `spec` compares, validated like `Estimator._sibling_metrics`."""
+    if n_siblings == 1 or (spec.metric_key is None and spec.method != "best"):
+        return None
+
+    metric = scores.get(spec.metric_key) if spec.metric_key else None
+    if metric is None or bool(torch.isnan(metric).any()):
+        raise ValueError(
+            f"Aggregation {spec.method!r} needs `metric_key` to name a metric monitored by a "
+            f"ModelCheckpoint in every checkpoint, got {spec.metric_key!r}."
+        )
+
+    return metric
+
+
+def _reduce_axis(
+    outputs: torch.Tensor,
+    dim: int,
+    spec: AggregationSpec,
+    scores: Dict[str, torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
+    """Aggregate the siblings along `dim` (the innermost remaining hierarchy axis) with a built-in
+    method. Returns the parents, the spread between the siblings and the parents' scores.
+    """
+    n_siblings = outputs.shape[dim]
+    metric = _check_metric(scores, spec, n_siblings)
+    parent_scores = {name: score.amin(dim=dim) for name, score in scores.items()}
+
+    if n_siblings == 1:
+        aggregated = outputs.squeeze(dim)
+        return aggregated, torch.zeros_like(aggregated), parent_scores
+
+    if spec.method == "mean":
+        return outputs.mean(dim=dim), outputs.std(dim=dim), parent_scores
+
+    if spec.method == "sum":
+        return outputs.sum(dim=dim), outputs.std(dim=dim) * math.sqrt(n_siblings), parent_scores
+
+    assert metric is not None  # "best": guaranteed by `_check_metric`
+    best = metric.argmin(dim=dim).to(outputs.device)
+    index = best.reshape(*best.shape, *([1] * (outputs.dim() - dim)))
+    index = index.expand(*best.shape, 1, *outputs.shape[dim + 1 :])
+    aggregated = torch.take_along_dim(outputs, index, dim=dim).squeeze(dim)
+    return aggregated, torch.zeros_like(aggregated), parent_scores
+
+
+def _aggregate_nodes(nodes: List[_Node], spec: AggregationSpec) -> Tuple[_Node, torch.Tensor]:
+    output, std = aggregate_siblings(
+        [node.output for node in nodes],
+        method=spec.method,
+        metrics=Estimator._sibling_metrics(nodes, spec),
+        metric_key=spec.metric_key,
+    )
+    scores = {
+        name: min(node.scores[name] for node in nodes)
+        for name in nodes[0].scores
+        if all(name in node.scores for node in nodes)
+    }
+    return _Node(output, scores), std
+
+
+class PseudoModel(nn.Module):
+    """Every trained model of a run behind a single ``model(x)`` call.
+
+    Args:
+        results_path: Results directory of a finished `MainTask` run.
+        estimators: The estimator(s) to return. Defaults to the run's final estimators, i.e. those no
+            other estimator requires.
+        device: Where the weights live and inputs are moved to. Defaults to the current accelerator,
+            or the CPU.
+        execution: How the members of a group are evaluated. "vectorized" uses one `torch.vmap` call
+            per group and raises if a model does not support it. "sequential" evaluates one member at
+            a time. "auto" (default) vectorises groups of two or more and falls back to sequential for
+            a group whose model `torch.vmap` cannot handle.
+        root: Aggregation method ("mean", "sum" or a dotted path, as in `AggregationSpec.method`)
+            combining several returned estimators into one tensor. Without it, several estimators are
+            returned as a ``{name: tensor}`` dict.
+        chunk_size: Evaluate at most this many members of a group at once, to bound memory.
+
+    Examples:
+        >>> import needle
+        >>> model = needle.load("runs/my_run")
+        >>> y = model(x)
+        >>> y, std = model(x, return_std=True)
+        >>> per_model = model.members(x)        # [systematic, ensemble, fold, batch, ...]
+        >>> print(model.plan)
+
+    Inputs are passed unchanged to every leaf model, so a model whose ``forward`` takes several
+    arguments is called as ``model(x, other)``. ``return_std`` and ``systematics`` are reserved
+    keyword names.
+    """
+
+    def __init__(
+        self,
+        results_path: Any,
+        estimators: Optional[Union[str, Sequence[str]]] = None,
+        device: Optional[Union[str, torch.device]] = None,
+        execution: Execution = "auto",
+        root: Optional[str] = None,
+        chunk_size: Optional[int] = None,
+        snapshot_file: str = "dag_snapshot.json",
+    ) -> None:
+        super().__init__()
+
+        if execution not in _EXECUTIONS:
+            raise ValueError(f"Unknown execution mode: {execution!r}. Expected one of {_EXECUTIONS}.")
+
+        self.dag: DAG = read_dag(results_path, snapshot_file)
+        self.execution: Execution = execution
+        self.root = root
+        self._outputs = self._select(estimators)
+
+        self.groups = nn.ModuleList()
+        # estimator -> one (group index, position in group) per leaf, in `EstimatorNode.leaves` order
+        self._slots: Dict[str, List[Tuple[int, int]]] = {}
+        self._scores: Dict[str, List[Dict[str, float]]] = {}
+        self._compile(chunk_size)
+
+        if device is None:
+            accelerator = torch.accelerator.current_accelerator() if torch.accelerator.is_available() else None
+            device = accelerator if accelerator is not None else "cpu"
+
+        self.to(device)
+        super().train(False)
+
+    def _select(self, estimators: Optional[Union[str, Sequence[str]]]) -> List[str]:
+        if estimators is None:
+            return self.dag.sinks
+
+        names = [estimators] if isinstance(estimators, str) else list(estimators)
+        unknown = [name for name in names if name not in self.dag.estimators]
+        if unknown or not names:
+            raise KeyError(f"Unknown estimator(s) {unknown!r}. Available are: {list(self.dag.estimators)}")
+
+        return names
+
+    def _compile(self, chunk_size: Optional[int]) -> None:
+        cpu = torch.device("cpu")
+        members: Dict[Tuple[Any, ...], List[Tuple[Leaf, nn.Module]]] = {}
+        location: Dict[str, Tuple[Tuple[Any, ...], int]] = {}
+
+        for name in self._outputs:
+            node = self.dag.estimators[name]
+            configs = {s: merge_systematic_config(node.config, s) for s in node.systematics}
+            input_models = self.dag.input_models(name)
+            self._scores[name] = []
+
+            for leaf in node.leaves:
+                config = configs[leaf.systematic]
+                model, scores = load_leaf_model(
+                    config.model_override, config.dataset_override, leaf.checkpoint, cpu, input_models
+                )
+                fingerprint = _fingerprint(model)
+                group = members.setdefault(fingerprint, [])
+                location[leaf.key] = (fingerprint, len(group))
+                group.append((leaf, model))
+                self._scores[name].append(scores)
+
+        group_index = {fingerprint: i for i, fingerprint in enumerate(members)}
+        for group in members.values():
+            self.groups.append(
+                _Group([leaf.key for leaf, _ in group], [model for _, model in group], self.execution, chunk_size)
+            )
+
+        for name in self._outputs:
+            self._slots[name] = [
+                (group_index[location[leaf.key][0]], location[leaf.key][1]) for leaf in self.dag.estimators[name].leaves
+            ]
+
+        n_models = sum(len(slots) for slots in self._slots.values())
+        logger.info(f"Compiled {n_models} models into {len(self.groups)} group(s)")
+
+    def train(self, mode: bool = True) -> PseudoModel:
+        """Inference only: the leaf models always stay in eval mode."""
+        super().train(False)
+        self.training = mode
+        return self
+
+    @property
+    def device(self) -> torch.device:
+        tensor = next(self.buffers(), None)
+        return tensor.device if tensor is not None else torch.device("cpu")
+
+    @property
+    def estimators(self) -> List[str]:
+        """The estimators this model returns."""
+        return list(self._outputs)
+
+    @property
+    def plan(self) -> str:
+        """A readable description of the execution plan."""
+        lines = [f"PseudoModel({self.dag.results_path}) on {self.device}, execution={self.execution!r}"]
+
+        for i, group in enumerate(self.groups):
+            assert isinstance(group, _Group)
+            n_params = sum(p.numel() for p in group.template.parameters())
+            lines.append(
+                f"  group {i}: {len(group)} x {type(group.template).__name__} "
+                f"({n_params:,} parameters each) via {group.strategy}"
+            )
+
+        for name in self._outputs:
+            node = self.dag.estimators[name]
+            used = sorted({g for g, _ in self._slots[name]})
+            layout = "x".join(map(str, node.shape)) if node.shape else "ragged"
+            lines.append(
+                f"  estimator {name!r}: {len(node.leaves)} models [systematics x ensembles x folds = {layout}] "
+                f"in group(s) {used}; folds: {node.fold_aggregation.method}, "
+                f"ensembles: {node.ensemble_aggregation.method}, systematics: {node.systematic_aggregation.method}"
+                f"{' (tree walk)' if not self._reducible(node) else ''}"
+            )
+
+        if len(self._outputs) > 1:
+            lines.append(f"  root: {self.root or 'none (returns a dict per estimator)'}")
+
+        return "\n".join(lines)
+
+    def __getitem__(self, estimator: str) -> PseudoModel:
+        """A view returning only `estimator`. It shares the weights of this model."""
+        if estimator not in self._outputs:
+            raise KeyError(f"Estimator {estimator!r} is not loaded. Loaded are: {self._outputs}")
+
+        view = copy.copy(self)
+        view._outputs = [estimator]
+        return view
+
+    @staticmethod
+    def _reducible(node: EstimatorNode) -> bool:
+        specs = (node.fold_aggregation, node.ensemble_aggregation, node.systematic_aggregation)
+        return node.shape is not None and all(spec.method in _BUILTIN_METHODS for spec in specs)
+
+    def _to_device(self, value: Any) -> Any:
+        return value.to(self.device) if isinstance(value, torch.Tensor) else value
+
+    def _leaf_outputs(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Dict[str, torch.Tensor]:
+        """Evaluate every needed group once; per estimator, the outputs of its leaves ``[n_leaves, ...]``."""
+        args = tuple(self._to_device(arg) for arg in args)
+        kwargs = {name: self._to_device(value) for name, value in kwargs.items()}
+        needed = sorted({g for name in self._outputs for g, _ in self._slots[name]})
+        group_outputs = {g: self.groups[g](*args, **kwargs) for g in needed}
+
+        outputs: Dict[str, torch.Tensor] = {}
+        for name in self._outputs:
+            slots = self._slots[name]
+            groups = {g for g, _ in slots}
+
+            if len(groups) == 1:
+                stacked = group_outputs[slots[0][0]]
+                positions = [p for _, p in slots]
+                if positions != list(range(stacked.shape[0])):
+                    stacked = stacked[torch.tensor(positions, device=stacked.device)]
+            else:
+                stacked = torch.stack([group_outputs[g][p] for g, p in slots], dim=0)
+
+            outputs[name] = stacked
+
+        return outputs
+
+    def _selection(self, node: EstimatorNode, systematics: Optional[Sequence[str]]) -> List[str]:
+        if systematics is None:
+            return node.systematics
+
+        requested = [systematics] if isinstance(systematics, str) else list(systematics)
+        unknown = [s for s in requested if s not in node.systematics]
+        if unknown or not requested:
+            raise ValueError(
+                f"Unknown systematics {unknown!r} for estimator {node.name!r}. Available are: {node.systematics}"
+            )
+
+        return [s for s in node.systematics if s in requested]
+
+    def _aggregate(
+        self, node: EstimatorNode, outputs: torch.Tensor, systematics: List[str]
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Fold -> ensemble -> systematic aggregation of one estimator's leaf outputs."""
+        keep = [i for i, leaf in enumerate(node.leaves) if leaf.systematic in systematics]
+        if len(keep) != len(node.leaves):
+            outputs = outputs[torch.tensor(keep, device=outputs.device)]
+
+        leaf_scores = [self._scores[node.name][i] for i in keep]
+
+        if self._reducible(node):
+            assert node.shape is not None
+            hierarchy = (len(systematics), node.shape[1], node.shape[2])
+            outputs = outputs.reshape(*hierarchy, *outputs.shape[1:])
+            names = {name for scores in leaf_scores for name in scores}
+            scores = {
+                name: torch.tensor([s.get(name, math.nan) for s in leaf_scores], dtype=torch.float64).reshape(hierarchy)
+                for name in names
+            }
+            outputs, _, scores = _reduce_axis(outputs, 2, node.fold_aggregation, scores)
+            outputs, _, scores = _reduce_axis(outputs, 1, node.ensemble_aggregation, scores)
+            aggregated, std, _ = _reduce_axis(outputs, 0, node.systematic_aggregation, scores)
+            return aggregated, std
+
+        leaves = [node.leaves[i] for i in keep]
+        systematic_nodes: List[_Node] = []
+        for systematic in systematics:
+            ensemble_nodes: List[_Node] = []
+
+            for ensemble in sorted({leaf.ensemble for leaf in leaves if leaf.systematic == systematic}):
+                fold_nodes = [
+                    _Node(outputs[i], leaf_scores[i])
+                    for i, leaf in enumerate(leaves)
+                    if leaf.systematic == systematic and leaf.ensemble == ensemble
+                ]
+                ensemble_nodes.append(_aggregate_nodes(fold_nodes, node.fold_aggregation)[0])
+
+            systematic_nodes.append(_aggregate_nodes(ensemble_nodes, node.ensemble_aggregation)[0])
+
+        result, std = _aggregate_nodes(systematic_nodes, node.systematic_aggregation)
+        return result.output, std
+
+    @torch.no_grad()
+    def members(self, *args: Any, systematics: Optional[Sequence[str]] = None, **kwargs: Any) -> Output:
+        """The un-aggregated outputs of every leaf model.
+
+        Returns ``[systematic, ensemble, fold, ...]`` for a rectangular estimator and ``[leaf, ...]``
+        (in `EstimatorNode.leaves` order) otherwise; a ``{name: tensor}`` dict for several estimators.
+        """
+        result: Dict[str, torch.Tensor] = {}
+
+        for name, outputs in self._leaf_outputs(args, kwargs).items():
+            node = self.dag.estimators[name]
+            selected = self._selection(node, systematics)
+            keep = [i for i, leaf in enumerate(node.leaves) if leaf.systematic in selected]
+            if len(keep) != len(node.leaves):
+                outputs = outputs[torch.tensor(keep, device=outputs.device)]
+            if node.shape is not None:
+                outputs = outputs.reshape(len(selected), node.shape[1], node.shape[2], *outputs.shape[1:])
+            result[name] = outputs
+
+        return result[self._outputs[0]] if len(self._outputs) == 1 else result
+
+    @torch.no_grad()
+    def forward(
+        self,
+        *args: Any,
+        return_std: bool = False,
+        systematics: Optional[Sequence[str]] = None,
+        **kwargs: Any,
+    ) -> Union[Output, Tuple[Output, Output]]:
+        """Evaluate every model and aggregate.
+
+        Args:
+            *args, **kwargs: Passed to every leaf model.
+            return_std: Also return the spread between the siblings of the outermost aggregation.
+                Spreads of the inner levels are not propagated.
+            systematics: Restrict the aggregation to these systematics (default: all trained).
+
+        Returns:
+            One tensor for a single estimator, or when `root` combines several. Otherwise a
+            ``{estimator: tensor}`` dict. With ``return_std=True``, an ``(output, std)`` pair.
+        """
+        means: Dict[str, torch.Tensor] = {}
+        stds: Dict[str, torch.Tensor] = {}
+
+        for name, outputs in self._leaf_outputs(args, kwargs).items():
+            node = self.dag.estimators[name]
+            means[name], stds[name] = self._aggregate(node, outputs, self._selection(node, systematics))
+
+        if len(self._outputs) == 1:
+            mean, std = means[self._outputs[0]], stds[self._outputs[0]]
+        elif self.root is not None:
+            mean, std = aggregate_siblings([means[name] for name in self._outputs], method=self.root)
+        else:
+            return (means, stds) if return_std else means
+
+        return (mean, std) if return_std else mean
+
+
+def load(
+    results_path: Any,
+    estimator: Optional[Union[str, Sequence[str]]] = None,
+    device: Optional[Union[str, torch.device]] = None,
+    execution: Execution = "auto",
+    root: Optional[str] = None,
+    chunk_size: Optional[int] = None,
+) -> PseudoModel:
+    """Load a finished run as a single model. See `PseudoModel` for the arguments.
+
+    Examples:
+        >>> import needle
+        >>> model = needle.load("runs/my_run")
+        >>> y = model(x)
+    """
+    return PseudoModel(
+        results_path, estimators=estimator, device=device, execution=execution, root=root, chunk_size=chunk_size
+    )
+
+
+__all__ = [
+    "PseudoModel",
+    "load",
+]

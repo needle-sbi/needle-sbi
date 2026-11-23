@@ -152,6 +152,49 @@ def _checkpoint_scores(checkpoint: Dict[str, Any]) -> Dict[str, float]:
     return scores
 
 
+def load_leaf_model(
+    model_config: Any,
+    dataset_config: Any,
+    ckpt_path: str,
+    device: torch.device,
+    input_models: Optional[Dict[str, str]] = None,
+) -> Tuple[nn.Module, Dict[str, float]]:
+    """Load one checkpoint into a frozen, eval-mode model on `device`, together with the scores
+    its training recorded (see `_checkpoint_scores`).
+
+    `input_models` is the upstream-checkpoint map an estimator with ``requires`` was trained with;
+    it is only passed on when given, so models without upstream estimators are built as before.
+    """
+    kwargs: Dict[str, Any] = {"dataset_config": dataset_config}
+    if input_models:
+        kwargs["input_models"] = input_models
+
+    lightning_module = hydra_instantiate(model_config, **kwargs)
+
+    if hasattr(lightning_module, "configure_model"):
+        lightning_module.configure_model()
+
+    checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
+    state_dict = checkpoint.get("state_dict", checkpoint)
+    lightning_module.load_state_dict(_clean_state_dict(state_dict, lightning_module))
+
+    # Unwrap the Lightning module so `forward()` matches the raw model's signature.
+    if isinstance(lightning_module, L.LightningModule) and hasattr(lightning_module, "model"):
+        if not isinstance(lightning_module.model, torch.nn.Module):
+            raise ValueError(f"LightningModule {lightning_module} does not wrap around a torch.nn.Module")
+
+        model = lightning_module.model
+    else:
+        model = lightning_module  # fallback in case lightning_module actually torch module
+
+    model.eval().to(device)
+
+    for param in model.parameters():
+        param.requires_grad = False
+
+    return model, _checkpoint_scores(checkpoint)
+
+
 def _module_device(module: nn.Module) -> torch.device:
     """The device `module` currently lives on, so it stays correct after `.to()`/`.cpu()`/`.cuda()`."""
     tensor = next(chain(module.parameters(), module.buffers()), None)
@@ -393,30 +436,7 @@ class Estimator(nn.Module):
         """Load one checkpoint into a frozen, eval-mode model on `device`, together with the scores
         its training recorded (see `_checkpoint_scores`).
         """
-        lightning_module = hydra_instantiate(model_config, dataset_config=dataset_config)
-
-        if hasattr(lightning_module, "configure_model"):
-            lightning_module.configure_model()
-
-        checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
-        state_dict = checkpoint.get("state_dict", checkpoint)
-        lightning_module.load_state_dict(_clean_state_dict(state_dict, lightning_module))
-
-        # Unwrap the Lightning module so `forward()` matches the raw model's signature.
-        if isinstance(lightning_module, L.LightningModule) and hasattr(lightning_module, "model"):
-            if not isinstance(lightning_module.model, torch.nn.Module):
-                raise ValueError(f"LightningModule {lightning_module} does not wrap around a torch.nn.Module")
-
-            model = lightning_module.model
-        else:
-            model = lightning_module  # fallback in case lightning_module actually torch module
-
-        model.eval().to(device)
-
-        for param in model.parameters():
-            param.requires_grad = False
-
-        return model, _checkpoint_scores(checkpoint)
+        return load_leaf_model(model_config, dataset_config, ckpt_path, device)
 
     def _vectorized_group(self, systematic: str) -> _VectorizedSiblings:
         """Build (and cache) the `_VectorizedSiblings` batching every ensemble/fold sibling under

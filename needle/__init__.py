@@ -8,17 +8,21 @@ import needle.utils.logging  # noqa: F401
 if TYPE_CHECKING:
     from needle import etl, ml, utils
     from needle.api import (
+        DAG,
         Aggregator,
         Estimator,
         InitResult,
+        PseudoModel,
         RunResult,
         UnknownTaskError,
         aggregate_siblings,
         configure_b2luigi,
         configure_law,
         init,
+        load,
         load_config,
         load_snapshot,
+        read_dag,
         run,
         train_single,
     )
@@ -40,6 +44,10 @@ __all__ = [
     "aggregate_siblings",
     "Aggregator",
     "load_snapshot",
+    "PseudoModel",
+    "load",
+    "DAG",
+    "read_dag",
 ]
 
 _SUBMODULES = {"etl", "ml", "utils", "eval"}
