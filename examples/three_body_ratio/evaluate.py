@@ -37,7 +37,7 @@ COMPONENTS = ("E", "px", "py", "pz")
 
 plt.rcParams.update(
     {
-        "font.size": 10,
+        "font.size": 13,
         "axes.edgecolor": GRID,
         "axes.labelcolor": INK,
         "axes.spines.top": False,
@@ -194,7 +194,7 @@ def plot_dalitz(events: Dict[str, np.ndarray], weights: Dict[str, np.ndarray], o
 
     for axis, (title, content) in zip(axes, panels):
         mesh = axis.pcolormesh(edges[0], edges[1], content.T, cmap="Blues", vmin=0, vmax=maximum, rasterized=True)
-        axis.set_title(title, fontsize=10, loc="left", color=INK)
+        axis.set_title(title, fontsize=12, loc="left", color=INK)
         axis.set_xlabel(r"$m^2_{12}$ [GeV$^2$]")
         axis.grid(False)
     axes[0].set_ylabel(r"$m^2_{23}$ [GeV$^2$]")
@@ -208,7 +208,7 @@ def plot_dalitz(events: Dict[str, np.ndarray], weights: Dict[str, np.ndarray], o
     with np.errstate(divide="ignore", invalid="ignore"):
         ratio = np.where(reference * is1.sum() >= 50, reweighted / reference, np.nan)
     mesh = axes[3].pcolormesh(coarse[0], coarse[1], ratio.T, cmap="RdBu_r", vmin=0.6, vmax=1.4, rasterized=True)
-    axes[3].set_title(r"reweighted / $p(x\,|\,y=1)$, bins with $\geq 50$ events", fontsize=10, loc="left", color=INK)
+    axes[3].set_title(r"reweighted / $p(x\,|\,y=1)$, bins with $\geq 50$ events", fontsize=12, loc="left", color=INK)
     axes[3].set_xlabel(r"$m^2_{12}$ [GeV$^2$]")
     axes[3].grid(False)
     figure.colorbar(mesh, ax=axes[3], label="Ratio")
@@ -225,7 +225,7 @@ def plot_ratio_vs_truth(truth: np.ndarray, estimates: List[Tuple[str, np.ndarray
         mesh = axis.hist2d(truth, estimate, bins=[bins, bins], cmap="Blues", norm=LogNorm(vmin=1), rasterized=True)[3]
         axis.plot(limits, limits, color=ORANGE, linewidth=1.5)
         rmse = float(np.sqrt(np.mean((estimate - truth) ** 2)))
-        axis.set_title(f"{title}\nRMSE of $\\log r$ = {rmse:.3f}", fontsize=10, loc="left", color=INK)
+        axis.set_title(f"{title}\nRMSE of $\\log r$ = {rmse:.3f}", fontsize=12, loc="left", color=INK)
         axis.set_xlabel(r"exact $\log r(x)$")
         axis.grid(False)
     np.atleast_1d(axes)[0].set_ylabel(r"learned $\log r(x)$")
@@ -275,7 +275,7 @@ def plot_methods(timings: Dict[str, Dict[str, float]], device: str, n_networks: 
     axis.set_yscale("log")
     axis.set_xlabel("Batch size (events)")
     axis.set_ylabel("Time per call (ms)")
-    axis.set_title(f"{n_networks} networks on {device}", fontsize=10, loc="left", color=INK)
+    axis.set_title(f"{n_networks} networks on {device}", fontsize=12, loc="left", color=INK)
     axis.legend()
     save(figure, output, "execution_methods")
 
