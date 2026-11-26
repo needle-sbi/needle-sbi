@@ -1,0 +1,5 @@
+_target_: needle.ml.lightning.models.ratio_classifier.RatioClassifierModule
+hidden_dim: 64
+n_hidden: 3
+lr: 0.001
+weight_decay: 0.0

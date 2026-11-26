@@ -18,10 +18,12 @@ if TYPE_CHECKING:
         aggregate_siblings,
         configure_b2luigi,
         configure_law,
+        density_ratio,
         init,
         load,
         load_config,
         load_snapshot,
+        log_density_ratio,
         read_dag,
         run,
         train_single,
@@ -48,6 +50,8 @@ __all__ = [
     "load",
     "DAG",
     "read_dag",
+    "density_ratio",
+    "log_density_ratio",
 ]
 
 _SUBMODULES = {"etl", "ml", "utils", "eval"}

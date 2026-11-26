@@ -28,6 +28,7 @@ from torch.func import functional_call, vmap
 from needle.api.aggregation import aggregate_siblings
 from needle.api.eval import Estimator, _Node, _resolve_devices, load_leaf_model
 from needle.api.graph import DAG, EstimatorNode, Leaf, read_dag
+from needle.api.ratio import density_ratio
 from needle.utils.config_schema import AggregationSpec
 from needle.utils.config_utils import merge_systematic_config
 from needle.utils.logging import ColorFormatter
@@ -676,6 +677,24 @@ class PseudoModel(nn.Module):
             result[name] = outputs
 
         return result[self._outputs[0]] if len(self._outputs) == 1 else result
+
+    def density_ratio(self, *args: Any, prior_ratio: float = 1.0, eps: float = 1e-7, **kwargs: Any) -> Output:
+        """The likelihood ratio ``r(x) = p(x | y=1) / p(x | y=0)`` of a run whose networks are classifiers.
+
+        Evaluates the pseudo-model, whose aggregated output is then the classifier score ``s(x)``,
+        and applies the ratio trick ``r = s / (1 - s)`` (see `needle.api.ratio.density_ratio`).
+        Weighting events drawn from ``p(x | y=0)`` by ``r(x)`` makes them follow ``p(x | y=1)``.
+
+        Only meaningful when the leaf models return probabilities in (0, 1), as
+        `needle.ml.lightning.models.RatioClassifierModule` does. Arguments other than `prior_ratio`
+        and `eps` are passed to `forward`.
+        """
+        score = self(*args, **kwargs)
+
+        if isinstance(score, dict):
+            return {name: density_ratio(value, prior_ratio, eps) for name, value in score.items()}
+
+        return density_ratio(score, prior_ratio, eps)
 
     @torch.no_grad()
     def forward(

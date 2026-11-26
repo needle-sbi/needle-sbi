@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from needle.api.init import InitResult, init
     from needle.api.law_settings import configure_law
     from needle.api.pseudo_model import PseudoModel, load
+    from needle.api.ratio import density_ratio, log_density_ratio
     from needle.api.run import RunResult, UnknownTaskError, run
     from needle.api.train import train_single
     from needle.tasks.b2luigi.workflows.common import configure_b2luigi
@@ -31,6 +32,8 @@ __all__ = [
     "load",
     "DAG",
     "read_dag",
+    "density_ratio",
+    "log_density_ratio",
 ]
 
 _MODULE_BY_NAME = {
@@ -53,6 +56,8 @@ _MODULE_BY_NAME = {
     "load": "needle.api.pseudo_model",
     "DAG": "needle.api.graph",
     "read_dag": "needle.api.graph",
+    "density_ratio": "needle.api.ratio",
+    "log_density_ratio": "needle.api.ratio",
 }
 
 
