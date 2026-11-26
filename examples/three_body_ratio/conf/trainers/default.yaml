@@ -1,5 +1,5 @@
 _target_: lightning.Trainer
-max_epochs: 5
+max_epochs: 15
 accelerator: auto
 devices: 1
 enable_progress_bar: false

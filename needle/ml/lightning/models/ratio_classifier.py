@@ -78,8 +78,9 @@ class RatioClassifierModule(L.LightningModule):
         dataset_config: The estimator's dataset config (passed in by the training task).
         hidden_dim: Width of the hidden layers.
         n_hidden: Number of hidden layers.
-        lr: Adam learning rate.
+        lr: Initial Adam learning rate.
         weight_decay: Adam weight decay.
+        lr_decay: Factor the learning rate is multiplied by after every epoch (1 keeps it constant).
     """
 
     def __init__(
@@ -89,10 +90,12 @@ class RatioClassifierModule(L.LightningModule):
         n_hidden: int = 3,
         lr: float = 1e-3,
         weight_decay: float = 0.0,
+        lr_decay: float = 1.0,
     ) -> None:
         super().__init__()
         self.lr = lr
         self.weight_decay = weight_decay
+        self.lr_decay = lr_decay
         num_features = len(DatasetConfig(**dataset_config).features_columns or [])
         self.model = RatioClassifier(num_features, hidden_dim=hidden_dim, n_hidden=n_hidden)
         self.loss = nn.BCEWithLogitsLoss()
@@ -115,5 +118,7 @@ class RatioClassifierModule(L.LightningModule):
     def validation_step(self, batch: tuple[torch.Tensor, ...], batch_idx: int) -> None:
         self.log("val_loss", self._loss(batch))
 
-    def configure_optimizers(self) -> torch.optim.Optimizer:
-        return torch.optim.Adam(self.parameters(), lr=self.lr, weight_decay=self.weight_decay)
+    def configure_optimizers(self) -> Any:
+        optimizer = torch.optim.Adam(self.parameters(), lr=self.lr, weight_decay=self.weight_decay)
+        scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=self.lr_decay)
+        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}

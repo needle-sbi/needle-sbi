@@ -60,7 +60,7 @@ def test_training_learns_a_known_ratio() -> None:
     y = torch.cat([torch.zeros(n, 1), torch.ones(n, 1)])
     module = RatioClassifierModule({**DATASET, "features_columns": ["x"]}, hidden_dim=16, n_hidden=2, lr=1e-2)
     module.log = lambda *args, **kwargs: None  # type: ignore[method-assign]  # no trainer attached
-    optimizer = module.configure_optimizers()
+    optimizer = module.configure_optimizers()["optimizer"]
 
     for step in range(300):
         index = torch.randint(0, 2 * n, (512,))
