@@ -72,6 +72,24 @@ class KFold:
         self._partition_dict: PartitionDict = self._keep if is_training else self._drop
 
     @property
+    def n_events(self) -> int:
+        """Number of events of this split: the training part or the validation fold.
+
+        Counted over every partition of the split, whatever :meth:`KFold.mask` removed afterwards,
+        so it is the size of the whole split and not of one worker's share.
+        """
+        selection = self._keep if self.is_training else self._drop
+        total = 0
+
+        for pid, event_ranges in selection.items():
+            if event_ranges is None:
+                total += self.divisions[pid + 1] - self.divisions[pid]
+            else:
+                total += sum(stop - start for start, stop in event_ranges)
+
+        return total
+
+    @property
     def partition_ids(self) -> list[int]:
         """List of valid partition ids
 

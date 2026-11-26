@@ -136,6 +136,14 @@ class TestKFold:
 
             assert sorted(val) == list(range(fold * fold_size, fold_end))
             assert sorted(train + val) == list(range(total))
+            assert KFold(fold, n_folds, divisions, is_training=True).n_events == len(train)
+            assert KFold(fold, n_folds, divisions, is_training=False).n_events == len(val)
+
+    def test_n_events_is_the_whole_split_after_masking(self) -> None:
+        """A worker masks away the partitions of the other workers; the split size must not change."""
+        kfold = KFold(1, 3, (0, 300, 600, 900), is_training=True)
+        kfold.mask([True, False])
+        assert kfold.n_events == 600
 
     def test_shuffle_keeps_the_ranges_of_each_partition(self) -> None:
         kfold = KFold(fold_index=1, n_folds=3, divisions=(0, 400, 500, 900, 1200), is_training=True)

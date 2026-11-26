@@ -53,3 +53,45 @@ def test_folds_tile_the_dataset(dataset_config: dict, multiprocessing_type: str)
 
         assert sorted(val) == list(range(fold_index * fold_size, fold_end))
         assert sorted(train + val) == list(range(N_EVENTS))
+        # The loaders report the size of their split, which Lightning uses to schedule validation.
+        assert len(datamodule.train_dataloader().dataset) == len(train)
+        assert len(datamodule.val_dataloader().dataset) == len(val)
+
+
+def test_validation_runs_in_a_kfold_training(dataset_config: dict) -> None:
+    """With the full dataset length reported for a k-fold split, an epoch ended before Lightning's
+    validation trigger and `val_loss` was never logged.
+    """
+    import lightning as L
+    import torch
+
+    class Regressor(L.LightningModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layer = torch.nn.Linear(1, 1)
+
+        def _loss(self, batch: tuple) -> torch.Tensor:
+            x, y = batch
+            return ((self.layer(x.flatten(1)) - y.flatten(1)) ** 2).mean()
+
+        def training_step(self, batch: tuple, batch_idx: int) -> torch.Tensor:
+            return self._loss(batch)
+
+        def validation_step(self, batch: tuple, batch_idx: int) -> None:
+            self.log("val_loss", self._loss(batch))
+
+        def configure_optimizers(self) -> torch.optim.Optimizer:
+            return torch.optim.SGD(self.parameters(), lr=1e-9)
+
+    datamodule = PaddedDataModule(dataset_config=dataset_config, fold_index=1, n_folds=N_FOLDS, batch_size=32)
+    trainer = L.Trainer(
+        max_epochs=2,
+        accelerator="cpu",
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        num_sanity_val_steps=0,
+    )
+    trainer.fit(Regressor(), datamodule=datamodule)
+    assert "val_loss" in trainer.callback_metrics
