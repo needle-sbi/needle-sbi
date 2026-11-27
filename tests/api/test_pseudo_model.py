@@ -206,6 +206,25 @@ class TestGroup:
         group.double()  # rebuilds the members from the converted stack
         assert group(x.double()).dtype == torch.float64
 
+    def test_vectorized_halves_the_chunk_size_when_out_of_memory(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        models = [nn.Linear(3, 2).eval() for _ in range(8)]
+        group = _Group([str(i) for i in range(8)], models, "vectorized", None)
+        x = torch.rand(4, 3)
+        expected = torch.stack([m(x) for m in models])
+        real_vmap, attempts = group._vmap, []
+
+        def limited(args: tuple, kwargs: dict, chunk_size: int | None, count: int | None = None) -> torch.Tensor:
+            attempts.append(chunk_size)
+            if (chunk_size or len(group)) > 2:  # pretend only two members fit at once
+                raise torch.OutOfMemoryError("simulated")
+            return real_vmap(args, kwargs, chunk_size, count)
+
+        monkeypatch.setattr(group, "_vmap", limited)
+        assert torch.allclose(group(x), expected, atol=1e-6)
+        assert attempts == [None, 4, 2] and group.chunk_size == 2
+        group(x)
+        assert attempts[-1] == 2  # the reduced chunk size is remembered
+
     def test_stacked_weights_follow_the_module(self) -> None:
         group = _Group(["a", "b"], [nn.Linear(3, 2).eval() for _ in range(2)], "auto", None).double()
         assert group(torch.rand(4, 3, dtype=torch.float64)).dtype == torch.float64

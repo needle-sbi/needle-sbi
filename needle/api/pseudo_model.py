@@ -156,6 +156,27 @@ class _Group(nn.Module):
 
         return vmap(member, in_dims=(0,) + (None,) * len(args), chunk_size=chunk_size)(stacked, *args)
 
+    def _vmap_within_memory(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> torch.Tensor:
+        """The vectorised call, with the chunk size halved for as long as the device runs out of memory.
+
+        The reduced chunk size is kept for later calls. With one member per chunk and still no
+        room, the out-of-memory error is raised.
+        """
+        while True:
+            try:
+                return self._vmap(args, kwargs, self.chunk_size)
+            except torch.OutOfMemoryError:
+                current = self.chunk_size or len(self)
+                if current <= 1:
+                    raise
+                self.chunk_size = current // 2
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                logger.warning(
+                    f"Vectorising {current} x {type(self.template).__name__} at once does not fit in memory; "
+                    f"continuing with chunks of {self.chunk_size}."
+                )
+
     @staticmethod
     def _batch_size(args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> int:
         for value in (*args, *kwargs.values()):
@@ -230,7 +251,7 @@ class _Group(nn.Module):
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
         """Outputs of every member, stacked: ``[n_members, ...]``."""
         if self.execution == "vectorized":
-            return self._vmap(args, kwargs, self.chunk_size)
+            return self._vmap_within_memory(args, kwargs)
 
         batch_size = self._batch_size(args, kwargs)
         if self.execution == "sequential" or len(self) == 1 or not self._vmap_supported or batch_size == 0:
@@ -402,7 +423,8 @@ class PseudoModel(nn.Module):
             to. Pays off for large batches of large networks, where one device is saturated. A later
             ``.to(device)`` gathers everything on that one device again.
         execution: How the members of a group are evaluated. "vectorized" uses one `torch.vmap` call
-            per group and raises if a model does not support it. "sequential" evaluates one member at
+            per group (split into chunks if the device runs out of memory) and raises if a model
+            does not support it. "sequential" evaluates one member at
             a time. "auto" (default) measures both on the first call of each batch-size bucket and
             keeps the faster one, chunking the vectorised call to fit the free device memory; a group
             whose model `torch.vmap` cannot handle is evaluated sequentially.
