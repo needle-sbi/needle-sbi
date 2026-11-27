@@ -166,6 +166,7 @@ def plot_marginals(events: Dict[str, np.ndarray], weights: Dict[str, np.ndarray]
             centres, learned / safe, yerr=learned_err / safe, fmt="o", color=AQUA, markersize=3, linewidth=1
         )
         bottom.set_ylim(0.5, 1.5)
+        bottom.set_yticks([0.6, 0.8, 1.0, 1.2, 1.4])
         bottom.set_xlabel(label)
         bottom.set_ylabel(r"Ratio to $y=1$" if column == 0 else "")
 
