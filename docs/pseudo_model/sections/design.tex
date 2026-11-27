@@ -1,0 +1,445 @@
+\section{Purpose and design philosophy}
+
+\subsection{What the pseudo-model is for}
+
+A \needle{} run trains one network per combination of \emph{estimator}, \emph{systematic
+variation}, \emph{ensemble member} and \emph{cross-validation fold}. A modest configuration already
+produces hundreds or thousands of checkpoints. The quantity a user wants is none of them
+individually: it is their combination, for example the mean over folds, then over ensemble
+members, then over systematic variations.
+
+The pseudo-model makes that combination a single object:
+
+\begin{lstlisting}[language=Python]
+import needle
+
+model = needle.load("runs/my_run")   # every checkpoint of the run, as one nn.Module
+y = model(x)                         # one aggregated tensor
+\end{lstlisting}
+
+The training graph fans \emph{out} from one task to many trainings. The pseudo-model walks the same
+graph in the opposite direction and fans \emph{in} from many networks to one output. This is what
+is meant by \emph{inverting the DAG} (\cref{fig:inversion}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  task/.style={draw=rule, fill=white, rounded corners=2pt, minimum height=6mm, minimum width=14mm, inner sep=2pt},
+  train/.style={task, draw=nblue, fill=nblue!12},
+  agg/.style={task, draw=norange, fill=norange!14},
+  >={Stealth[length=2mm]}]
+  % ---- training direction (left) ----
+  \node[task] (main) at (0,0) {Main};
+  \node[task] (est) at (0,-1.1) {Estimator};
+  \node[task] (sys) at (0,-2.2) {Systematic};
+  \node[task] (e0) at (-1.6,-3.3) {Ensemble 0};
+  \node[task] (e1) at (1.6,-3.3) {Ensemble 1};
+  \foreach \i/\x in {0/-2.6,1/-1.6,2/-0.6}{ \node[train, minimum width=8mm] (a\i) at (\x,-4.6) {$f_{0\i}$}; \draw[->] (e0) -- (a\i); }
+  \foreach \i/\x in {0/0.6,1/1.6,2/2.6}{ \node[train, minimum width=8mm] (b\i) at (\x,-4.6) {$f_{1\i}$}; \draw[->] (e1) -- (b\i); }
+  \draw[->] (main) -- (est); \draw[->] (est) -- (sys); \draw[->] (sys) -- (e0); \draw[->] (sys) -- (e1);
+  \node[muted, align=center] at (0,0.9) {\textbf{Training}: the graph fans out};
+  \node[muted] at (0,-5.3) {one training per fold};
+  % ---- inference direction (right) ----
+  \begin{scope}[xshift=8.2cm]
+  \node[task] (x) at (0,-5.5) {input $x$};
+  \foreach \i/\x in {0/-2.6,1/-1.6,2/-0.6}{ \node[train, minimum width=8mm] (c\i) at (\x,-4.4) {$f_{0\i}$}; \draw[->] (x) -- (c\i); }
+  \foreach \i/\x in {0/0.6,1/1.6,2/2.6}{ \node[train, minimum width=8mm] (d\i) at (\x,-4.4) {$f_{1\i}$}; \draw[->] (x) -- (d\i); }
+  \node[agg] (g0) at (-1.6,-3.1) {folds};
+  \node[agg] (g1) at (1.6,-3.1) {folds};
+  \node[agg] (ge) at (0,-2.0) {ensembles};
+  \node[agg] (gs) at (0,-0.9) {systematics};
+  \node[task] (y) at (0,0.1) {output $y$};
+  \foreach \i in {0,1,2}{ \draw[->] (c\i) -- (g0); \draw[->] (d\i) -- (g1); }
+  \draw[->] (g0) -- (ge); \draw[->] (g1) -- (ge); \draw[->] (ge) -- (gs); \draw[->] (gs) -- (y);
+  \node[muted, align=center] at (0,0.9) {\textbf{Inference}: the graph fans in};
+  \end{scope}
+  \draw[->, very thick, muted] (3.4,-2.4) -- node[above, font=\footnotesize] {invert} (4.8,-2.4);
+\end{tikzpicture}
+\caption{The training graph and its inversion, for one estimator with one systematic variation,
+two ensemble members and three folds. Blue nodes are networks: a training task on the left, the
+trained network on the right. Every coordinating task of the training graph becomes an
+\textcolor{norange!80!black}{aggregation point} of the pseudo-model.}
+\label{fig:inversion}
+\end{figure}
+
+\subsection{Design principles}
+
+The implementation follows six principles. Each one is a response to a concrete weakness of the
+earlier pseudo-model code (the \code{gitlab-orchestrator} prototype and its port to
+\code{needle.evaluation}).
+
+\begin{description}[leftmargin=1.5em, style=nextline]
+\item[The run directory is the only input.]
+  Everything needed to rebuild the model is read from \code{dag\_snapshot.json} and
+  \code{config.yaml} in the results directory. No task object, no scheduler and no training code
+  path is involved, so a run can be loaded on another machine, long after the orchestrator
+  finished. If the directory was moved, checkpoints are located relative to its new position.
+
+\item[Separate reading the graph from executing it.]
+  The earlier code interleaved three concerns in one \code{forward}: discovering the networks,
+  deciding how to run them and aggregating their outputs. Here they are three stages
+  (\cref{fig:pipeline}): a reader that produces an explicit graph, a compiler that turns the graph
+  into an execution plan, and an executor. Each stage can be inspected and tested on its own.
+
+\item[Group by what a network \emph{is}, not by what it is \emph{called}.]
+  Networks are batched together when they have the same architecture, established from a
+  fingerprint of the module tree and tensor shapes. The earlier code assumed that all networks of
+  one estimator were identical; that assumption fails as soon as a systematic variation changes
+  the model.
+
+\item[Measure, do not guess.]
+  Which execution strategy is fastest depends on the batch size, the network size, the number of
+  networks and the device. The benchmarks in \cref{sec:performance} show that no fixed choice is
+  right everywhere. The default mode therefore times the candidates on the real input the first
+  time a batch size is seen and keeps the winner.
+
+\item[One module in, one tensor out.]
+  A pseudo-model is an ordinary \code{torch.nn.Module}. It moves with \code{.to()}, it is frozen
+  and in evaluation mode, and by default it returns a single tensor. Stacked weights are
+  registered buffers, so nothing is left behind on the wrong device.
+
+\item[Correctness is defined by a reference.]
+  The sequential tree walk of \code{needle.api.eval.Estimator} is the reference implementation.
+  Every strategy of the pseudo-model is tested to agree with it, on hand-built runs and on a
+  trained one, and the benchmark records the largest difference between strategies at every grid
+  point.
+\end{description}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\small, >={Stealth[length=2mm]},
+  box/.style={draw=rule, fill=white, rounded corners=2pt, align=center, minimum height=11mm, text width=24mm, inner sep=3pt},
+  stage/.style={box, draw=nblue, fill=nblue!10},
+  disk/.style={box, draw=muted, fill=panel, text width=31mm}]
+  \node[disk] (disk) {\code{dag\_snapshot.json}\\\code{config.yaml}\\checkpoints};
+  \node[stage, right=7mm of disk] (read) {\textbf{Read}\\\code{read\_dag}};
+  \node[box, right=7mm of read] (dag) {\code{DAG}\\estimators, leaves, aggregations};
+  \node[stage, right=7mm of dag] (compile) {\textbf{Compile}\\fingerprint, group, stack};
+  \node[box, below=9mm of compile] (plan) {groups of stacked weights};
+  \node[stage, left=7mm of plan] (exec) {\textbf{Execute}\\loop, vmap or shards};
+  \node[box, left=7mm of exec] (leafout) {leaf outputs\\$[S,E,F,\dots]$};
+  \node[stage, left=7mm of leafout] (aggr) {\textbf{Aggregate}\\reduce axes};
+  \draw[->] (disk) -- (read); \draw[->] (read) -- (dag); \draw[->] (dag) -- (compile);
+  \draw[->] (compile) -- (plan); \draw[->] (plan) -- (exec); \draw[->] (exec) -- (leafout); \draw[->] (leafout) -- (aggr);
+  \node[left=6mm of aggr] (y) {$y$}; \draw[->] (aggr) -- (y);
+  \node[above=4mm of exec] (x) {$x$}; \draw[->] (x) -- (exec);
+  \begin{scope}[on background layer]
+    \node[draw=rule, dashed, rounded corners=3pt, fit=(read)(dag)(compile), inner sep=5pt,
+          label={[muted,font=\footnotesize]above:once, when the model is loaded}] {};
+    \node[draw=rule, dashed, rounded corners=3pt, fit=(exec)(leafout)(aggr)(plan), inner sep=5pt,
+          label={[muted,font=\footnotesize]below:on every call}] {};
+  \end{scope}
+\end{tikzpicture}
+\caption{The four stages of the pseudo-model. Reading and compiling happen once; executing and
+aggregating happen on every call.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Alternatives that were considered}
+
+Three approaches were weighed before the present one was built.
+
+\begin{enumerate}[leftmargin=1.5em]
+\item \emph{Extend the existing \code{Estimator}.} Keep the tree walk and add branches for each new
+  optimisation. This is the smallest change, but graph traversal and execution stay entangled and
+  aggregation remains a Python loop over dictionaries.
+\item \emph{Compile the DAG} (chosen). Build an explicit graph, lower it to groups of stacked
+  weights and reduce tensor axes for the aggregation.
+\item \emph{Export a standalone artefact.} Go one step further and write the compiled model to a
+  single file that needs neither \needle{} nor the run directory. This restricts the supported
+  models and aggregators and is left as a possible back end of the compiled graph.
+\end{enumerate}
+
+\section{NEEDLE and its public API}
+
+\subsection{The orchestrator in brief}
+
+\needle{} layers three frameworks. \emph{Luigi} supplies the task and dependency model, through
+one of two interchangeable back ends: \emph{law} or \emph{b2luigi}. \emph{Hydra} supplies the
+configuration. \emph{PyTorch Lightning} runs the training inside the leaf task. The tasks form a
+strict hierarchy (\cref{fig:tasks}); only \code{TrainingTask} trains a network, and every task
+above it is a coordinator whose sole output is a marker file.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\small, >={Stealth[length=2mm]},
+  task/.style={draw=rule, fill=white, rounded corners=2pt, minimum height=6.5mm, minimum width=30mm},
+  train/.style={task, draw=nblue, fill=nblue!12},
+  note/.style={muted, font=\footnotesize, anchor=west}]
+  \node[task] (m) at (0,0) {\code{MainTask}};
+  \node[task] (e) at (0,-1) {\code{EstimatorTask}};
+  \node[task] (s) at (0,-2) {\code{SystematicTask}};
+  \node[task] (n) at (0,-3) {\code{EnsembleTask}};
+  \node[task] (f) at (0,-4) {\code{FoldTask}};
+  \node[train] (t) at (0,-5) {\code{TrainingTask}};
+  \foreach \a/\b in {m/e,e/s,s/n,n/f,f/t}{ \draw[->] (\a) -- (\b); }
+  \node[note] at (2.1,0) {writes \code{config.yaml}, then \code{dag\_snapshot.json}};
+  \node[note] at (2.1,-1) {one per entry of \code{estimators}};
+  \node[note] at (2.1,-2) {one per entry of \code{expands.systematics}};
+  \node[note] at (2.1,-3) {one per \code{expands.ensembles.num}};
+  \node[note] at (2.1,-4) {one per \code{expands.folds.num}};
+  \node[note] at (2.1,-5) {\code{trainer.fit}, then \code{model.ckpt}};
+\end{tikzpicture}
+\caption{The task hierarchy. Each level requires the level below it; the number of
+\code{TrainingTask}s is the product of the fan-outs.}
+\label{fig:tasks}
+\end{figure}
+
+\subsection{What a finished run leaves on disk}
+
+The pseudo-model depends on exactly three things written by the orchestrator.
+
+\dirtree{%
+.1 <results\_path>/.
+.2 config.yaml\DTcomment{the fully resolved configuration}.
+.2 dag\_snapshot.json\DTcomment{one entry per trained network}.
+.2 est\_\_<estimator>/.
+.3 syst\_\_<systematic>/.
+.4 ensem\_\_<i>/.
+.5 fold\_\_<k>/.
+.6 model.ckpt\DTcomment{Lightning checkpoint}.
+.6 model\_config.yaml.
+.6 input\_models.json\DTcomment{checkpoints of upstream estimators}.
+}
+
+\code{dag\_snapshot.json} is a flat mapping from a key to a checkpoint path. The key is a
+URL-encoded query string that names the position of the network in the graph:
+
+\begin{lstlisting}
+{
+  "est=ratio&syst=nominal&ensem=0&fold=0": "/.../ensem__0/fold__0/model.ckpt",
+  "est=ratio&syst=nominal&ensem=0&fold=1": "/.../ensem__0/fold__1/model.ckpt",
+  ...
+}
+\end{lstlisting}
+
+The snapshot records \emph{which} networks exist. \emph{How} they combine is recorded in
+\code{config.yaml}: each level carries an \code{AggregationSpec} with a \code{method}
+(\code{mean}, \code{sum}, \code{best}, or the dotted path of a custom callable) and an optional
+\code{metric\_key}.
+
+\begin{lstlisting}[language=yaml]
+estimators:
+  ratio:
+    systematic_aggregation: {method: mean}
+    expands:
+      ensembles: {num: 100, aggregation: {method: mean}}
+      folds:     {num: 10,  aggregation: {method: mean}}
+\end{lstlisting}
+
+\subsection{Structure of the public API}
+
+The package \code{needle.api} is the interface for use outside a running orchestrator. Its members
+are re-exported from the top-level package and imported lazily, so \code{import needle} stays fast.
+\Cref{tab:api} lists them by purpose; \cref{sec:reference} documents the ones concerned with
+inference.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Purpose & Object & Module \\
+\midrule
+Set up a project & \code{init}, \code{InitResult} & \code{needle.api.init} \\
+ & \code{configure\_law}, \code{configure\_b2luigi} & \code{needle.api.law\_settings}, \dots \\
+Configure & \code{load\_config} & \code{needle.api.config} \\
+Train & \code{run}, \code{RunResult} & \code{needle.api.run} \\
+ & \code{train\_single} & \code{needle.api.train} \\
+Read a run & \code{read\_dag}, \code{DAG} & \code{needle.api.graph} \\
+ & \code{load\_snapshot} & \code{needle.api.eval} \\
+Infer & \code{load}, \code{PseudoModel} & \code{needle.api.pseudo\_model} \\
+ & \code{Estimator} (reference implementation) & \code{needle.api.eval} \\
+Aggregate & \code{aggregate\_siblings}, \code{Aggregator} & \code{needle.api.aggregation} \\
+Likelihood ratio & \code{density\_ratio}, \code{log\_density\_ratio} & \code{needle.api.ratio} \\
+\bottomrule
+\end{tabular}
+\caption{The public \needle{} API. Every object is available as \code{needle.<name>}.}
+\label{tab:api}
+\end{table}
+
+A complete session uses one object from each of three rows:
+
+\begin{lstlisting}[language=Python]
+import needle
+
+needle.run("MainTask", config_file="conf/config.yaml", results_path="runs/my_run")
+model = needle.load("runs/my_run")
+y = model(x)
+\end{lstlisting}
+
+\section{Design of the pseudo-model module}
+
+The implementation is split over three modules: \code{needle.api.graph} (reading),
+\code{needle.api.pseudo\_model} (compiling and executing) and \code{needle.api.aggregation}
+(combining siblings).
+
+\subsection{Reading: the graph}
+
+\code{read\_dag} parses the snapshot and the configuration into three plain dataclasses.
+A \code{Leaf} is one trained network: its four coordinates and its checkpoint. An
+\code{EstimatorNode} holds the leaves of one estimator in a fixed order (systematic, then
+ensemble, then fold) together with its aggregation settings and the names of the estimators it
+requires. A \code{DAG} holds the estimators in dependency order.
+
+Two properties of the graph drive the later stages. \code{EstimatorNode.shape} is
+$(S, E, F)$ when every systematic has the same ensemble members and every member the same folds,
+and \code{None} otherwise; a rectangular estimator can be aggregated by reducing tensor axes.
+\code{DAG.sinks} lists the estimators no other estimator requires; these are the outputs of the
+run and the default outputs of the pseudo-model.
+
+\subsection{Compiling: fingerprints and groups}
+
+Each checkpoint is loaded exactly as the training task built it: the model is instantiated from
+the configuration of its systematic variation, receives the checkpoints of its upstream
+estimators if it has any, and loads its weights. A Lightning module that wraps its network in an
+attribute named \code{model} is unwrapped, so the call signature is that of the network.
+
+Every loaded network is then \emph{fingerprinted}. The fingerprint consists of
+\begin{itemize}[nosep, leftmargin=1.5em]
+\item the class of every sub-module and its plain attributes (activation choice, dropout rate,
+  layer sizes),
+\item the name, shape and data type of every parameter and buffer.
+\end{itemize}
+Networks with equal fingerprints form a \emph{group}, regardless of which estimator, systematic,
+ensemble member or fold they belong to. A group keeps one network as a template and stores the
+parameters of all its members stacked along a new leading axis:
+\[
+  W^{(\ell)} \in \mathbb{R}^{N \times d_\mathrm{out} \times d_\mathrm{in}}
+  \quad\text{for}\quad
+  W^{(\ell)}_1,\dots,W^{(\ell)}_N \in \mathbb{R}^{d_\mathrm{out} \times d_\mathrm{in}} .
+\]
+Buffers whose values differ between members, such as normalisation statistics, are stacked in the
+same way; buffers that are equal stay on the template and are shared.
+
+\subsection{Executing: three methods}
+\label{sec:methods}
+
+A group can evaluate its $N$ members on an input $x$ in three ways (\cref{fig:methods}).
+
+\begin{description}[leftmargin=1.5em, style=nextline]
+\item[Serial (\code{execution="sequential"}).]
+  One ordinary forward call per member. The member modules are views into the stacked weights, so
+  this costs no additional memory. It is the fastest method when a single network already keeps
+  the device busy.
+\item[Vectorised (\code{execution="vectorized"}).]
+  One call of \code{torch.vmap} over the stacked weights: every layer becomes a single batched
+  operation over all members. It is the fastest method when the work per network is small, because
+  $N$ sets of kernel launches collapse into one. Its memory grows with $N$ times the batch size;
+  if the device runs out of memory, the call is split into chunks of members.
+\item[Parallel (\code{devices=...}).]
+  The members of each group are split into contiguous shards, one per device. The input is copied
+  to every device, the shards run concurrently, and the outputs are gathered in member order. Each
+  shard is itself a group and chooses between the serial and the vectorised method.
+\end{description}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize, >={Stealth[length=1.8mm]},
+  net/.style={draw=nblue, fill=nblue!12, rounded corners=1.5pt, minimum width=7mm, minimum height=5mm, inner sep=1pt},
+  dev/.style={draw=rule, fill=panel, rounded corners=3pt, inner sep=5pt},
+  op/.style={draw=naqua, fill=naqua!14, rounded corners=1.5pt, minimum height=5mm, inner sep=2pt},
+  lab/.style={font=\small\bfseries}]
+  % ---------- serial ----------
+  \node[lab] at (1.9,0.9) {Serial};
+  \node (xs) at (-0.5,0) {$x$};
+  \foreach \i/\x in {1/0.6,2/1.6,3/2.6}{ \node[net] (s\i) at (\x,0) {$f_\i$}; }
+  \node (sd) at (3.4,0) {$\cdots$};
+  \node[net] (sn) at (4.2,0) {$f_N$};
+  \draw[->] (xs) -- (s1); \draw[->] (s1) -- (s2); \draw[->] (s2) -- (s3); \draw[->] (s3) -- (sd); \draw[->] (sd) -- (sn);
+  \begin{scope}[on background layer]\node[dev, fit=(s1)(sn), label={[muted]below:one device, one network at a time}] {};\end{scope}
+  \draw[->, muted] (0.3,-1.25) -- node[below, muted] {time} (4.5,-1.25);
+  % ---------- vectorised ----------
+  \begin{scope}[xshift=6.9cm]
+  \node[lab] at (1.9,0.9) {Vectorised};
+  \node (xv) at (-0.5,0) {$x$};
+  \foreach \d in {0.24,0.16,0.08,0}{ \node[net, minimum width=30mm, minimum height=8mm] at (1.9+\d,0+\d) {}; }
+  \node at (1.9,0) {$W^{(\ell)}\in\mathbb{R}^{N\times d\times d}$};
+  \draw[->] (xv) -- (0.35,0);
+  \node (yv) at (4.6,0.1) {$[N,B]$};
+  \draw[->] (3.6,0.1) -- (yv);
+  \begin{scope}[on background layer]\node[dev, fit={(0.3,-0.45) (3.7,0.7)}, label={[muted]below:one device, one batched call}] {};\end{scope}
+  \end{scope}
+  % ---------- parallel ----------
+  \begin{scope}[yshift=-3.6cm, xshift=2.2cm]
+  \node[lab] at (3.6,1.15) {Parallel (multi-GPU)};
+  \node (xp) at (-0.9,0) {$x$};
+  \foreach \g/\y in {0/0.55,1/-0.55}{
+    \foreach \i/\x in {1/1.2,2/2.1,3/3.0}{ \node[net] (p\g\i) at (\x,\y) {}; }
+    \begin{scope}[on background layer]\node[dev, fit=(p\g1)(p\g3)] (dv\g) {};\end{scope}
+    \node[muted, anchor=west] at (3.55,\y) {GPU \g};
+    \draw[->] (xp) -- (dv\g.west);
+  }
+  \node at (2.1,0.55) {};
+  \node[op] (gather) at (7.2,0) {gather in member order};
+  \draw[->] (4.6,0.55) -- (gather.west |- 0,0.12);
+  \draw[->] (4.6,-0.55) -- (gather.west |- 0,-0.12);
+  \node (yp) at (9.9,0) {$[N,B]$}; \draw[->] (gather) -- (yp);
+  \node[muted] at (3.6,-1.3) {shards run concurrently; each shard is serial or vectorised};
+  \end{scope}
+\end{tikzpicture}
+\caption{The three ways a group of $N$ identical networks is evaluated. $B$ is the batch size.}
+\label{fig:methods}
+\end{figure}
+
+\paragraph{Choosing automatically.}
+With the default \code{execution="auto"} a group decides per batch size. On the first call with a
+batch size in a given power-of-two range it
+\begin{enumerate}[nosep, leftmargin=1.5em]
+\item times the serial method on a few members and scales the result to $N$ (its cost per member
+  is constant);
+\item on an accelerator, runs the vectorised method on a few members and measures the memory per
+  member, from which it derives a chunk size that fits in half of the free device memory;
+\item times the vectorised method on the whole group;
+\item keeps the vectorised method if it is at least 10\,\% faster, and the serial method otherwise,
+  since at equal speed the serial method needs far less memory.
+\end{enumerate}
+The calibrating call returns a correct result. A network that \code{torch.vmap} cannot handle, for
+example one with data-dependent control flow, is evaluated serially, and so is a vectorised call
+that runs out of memory. The decisions are visible in \code{model.plan}.
+
+\subsection{Aggregating: reducing axes}
+
+All leaf outputs of a rectangular estimator are arranged in one tensor
+\[
+  Y \in \mathbb{R}^{S \times E \times F \times B \times \cdots},
+\]
+with $S$ systematic variations, $E$ ensemble members and $F$ folds. The three aggregation levels
+are then three reductions, each over one axis:
+\[
+  y \;=\; \operatorname*{agg}_{s}\;\operatorname*{agg}_{e}\;\operatorname*{agg}_{f}\; Y_{s e f} .
+\]
+For the built-in methods a reduction over $n$ siblings $y_1,\dots,y_n$ returns
+
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Method & Aggregate & Spread \\
+\midrule
+\code{mean} & $\bar y = \frac1n\sum_i y_i$ & $\sigma = \sqrt{\frac{1}{n-1}\sum_i (y_i-\bar y)^2}$ \\
+\code{sum} & $\sum_i y_i$ & $\sqrt{n}\,\sigma$ \\
+\code{best} & $y_{i^\ast}$, $i^\ast = \arg\min_i m_i$ & $0$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+where $m_i$ is the value of \code{metric\_key} recorded by a \code{ModelCheckpoint} callback during
+training; a group of networks is scored by the lowest value among its members. A single sibling is
+passed through with zero spread.
+
+An estimator that is not rectangular, or that names a custom aggregation callable, is aggregated
+by walking the tree with \code{aggregate\_siblings}, exactly as the reference implementation does.
+Both paths are tested to give the same result.
+
+\paragraph{Uncertainty.}
+With \code{return\_std=True} the pseudo-model also returns the spread of the \emph{outermost}
+aggregation. Spreads of the inner levels are not propagated. When only one systematic variation
+exists, the returned spread is therefore zero; the spread between ensemble members is available
+from \code{model.members(x)} (see \cref{sec:walkthrough}).
+
+\paragraph{Several estimators.}
+If the pseudo-model returns more than one estimator, the result is a dictionary keyed by estimator
+name, unless a \code{root} aggregation is given, which combines them into one tensor.

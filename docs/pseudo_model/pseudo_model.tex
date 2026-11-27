@@ -1,0 +1,92 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[scaled=0.92]{inconsolata}
+\usepackage{microtype}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{dirtree}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit,backgrounds,decorations.pathreplacing}
+\usepackage[hidelinks]{hyperref}
+\usepackage[nameinlink,noabbrev]{cleveref}
+
+% Colours: one validated categorical palette, used with the same meaning throughout.
+\definecolor{nblue}{HTML}{2A78D6}
+\definecolor{norange}{HTML}{EB6834}
+\definecolor{naqua}{HTML}{1BAF7A}
+\definecolor{nyellow}{HTML}{EDA100}
+\definecolor{nviolet}{HTML}{6250D6}
+\definecolor{ink}{HTML}{0B0B0B}
+\definecolor{muted}{HTML}{52514E}
+\definecolor{rule}{HTML}{CFCEC8}
+\definecolor{panel}{HTML}{F4F3F0}
+
+\lstdefinestyle{needle}{
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{nblue},
+  commentstyle=\color{muted}\itshape,
+  stringstyle=\color{norange!85!black},
+  backgroundcolor=\color{panel},
+  frame=single, rulecolor=\color{rule}, framesep=6pt, xleftmargin=8pt, xrightmargin=8pt,
+  showstringspaces=false, columns=fullflexible, keepspaces=true, breaklines=true,
+  upquote=true, literate={~}{{\textasciitilde}}1
+}
+\lstset{style=needle}
+\lstdefinelanguage{yaml}{
+  morecomment=[l]{\#}, morestring=[b]", morestring=[b]', sensitive=true
+}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\needle}{\textsc{needle}}
+
+% Object-reference entries.
+\newenvironment{apiobject}[2]{%
+  \par\medskip\noindent
+  \begin{minipage}{\linewidth}
+  \colorbox{panel}{\parbox{\dimexpr\linewidth-2\fboxsep}{\textcolor{muted}{\small #1}\\[1pt]\ttfamily\small #2}}
+  \end{minipage}\par\nobreak\smallskip\noindent\ignorespaces}{\par}
+\newlist{apiargs}{description}{1}
+\setlist[apiargs]{font=\normalfont\ttfamily\small, leftmargin=2.2em, labelindent=0.8em, itemsep=1pt, topsep=3pt}
+
+\setlength{\parskip}{0.5em}
+\setlength{\parindent}{0pt}
+
+\title{\textbf{The NEEDLE pseudo-model}\\[4pt]
+\large Design, object reference and a worked likelihood-ratio example}
+\author{NEEDLE developers}
+\date{Branch \code{feature\_v7\_pseudo\_model\_dag\_compile\_sjiggins} \textperiodcentered\ November 2026}
+
+\input{sections/numbers}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}\noindent
+\needle{} orchestrates the training of many neural networks as a directed acyclic graph (DAG) of
+tasks. The \emph{pseudo-model} inverts that graph: it reads what a finished run left on disk and
+returns a single PyTorch module, so that a user calls \code{model(x)} once and receives the
+aggregated answer of every network. This document explains the design principles behind the
+pseudo-model, the structure of the public \needle{} API and of the pseudo-model module, and
+documents every public object. It then walks through a complete example on simulated three-body
+decays, in which 1000 classifiers are trained and combined into a neural likelihood-ratio
+estimator, and it reports what was measured and what remains open.
+\end{abstract}
+
+\tableofcontents
+\clearpage
+
+\input{sections/design}
+\input{sections/reference}
+\input{sections/walkthrough}
+\input{sections/performance}
+\input{sections/limits}
+
+\end{document}

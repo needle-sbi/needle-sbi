@@ -1,0 +1,353 @@
+\section{Walk-through: a neural likelihood ratio for three-body decays}
+\label{sec:walkthrough}
+
+This section follows one complete example, from simulated events to a validated result. Every file
+it mentions is in \code{examples/three\_body\_ratio/}, and every number was produced by the run
+described here: \NNetworks{} networks, trained on the DESY NAF and evaluated on a \EvalDevice.
+
+\subsection{The task}
+
+Consider two hypotheses, $y=0$ and $y=1$, for how events $x$ are distributed. A classifier trained
+with binary cross-entropy on equally many events of each converges to
+\[
+  s(x) \;=\; \frac{p(x\,|\,y=1)}{p(x\,|\,y=0) + p(x\,|\,y=1)} ,
+\]
+and the likelihood ratio follows from the \emph{ratio trick}:
+\begin{equation}
+  r(x) \;=\; \frac{p(x\,|\,y=1)}{p(x\,|\,y=0)} \;=\; \frac{s(x)}{1 - s(x)} .
+  \label{eq:ratio}
+\end{equation}
+The ratio is an importance weight. Since
+\[
+  p(x\,|\,y=1) \;=\; r(x)\,p(x\,|\,y=0),
+\]
+weighting each event of a $y=0$ sample by $r(x)$ gives a sample distributed according to $y=1$.
+The example checks exactly this statement, event by event and in distributions.
+
+\paragraph{The two hypotheses.}
+Both describe the decay of a particle of mass $M = 1.864$\,GeV into three particles of mass
+$0.139$\,GeV. Because the masses are identical, both hypotheses populate the same phase space, so
+the ratio is finite everywhere. They differ in their resonances:
+
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+ & Resonances (channel, mass, width in GeV) & Relative phases \\
+\midrule
+$y=0$ & $s_{12}$: 0.77, 0.15 \quad $s_{23}$: 0.98, 0.07 & $0,\ 0$ \\
+$y=1$ & $s_{12}$: 0.77, 0.15 \quad $s_{23}$: 0.98, 0.07 \quad $s_{13}$: 0.98, 0.07 & $0,\ \pi/2,\ \pi$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+An event is the twelve numbers $(E, p_x, p_y, p_z)$ of the three decay products. The simulator
+also evaluates the exact density of any event under either hypothesis, so the exact ratio
+$r(x)$ is known and the learned one can be compared with it. The exact $\log r$ ranges from about
+$-7$ to $+6$ over the sample: the hypotheses overlap everywhere but differ strongly.
+
+\subsection{Step 1: prepare the data}
+
+The simulator returns events with importance weights. \code{generate.py} resamples them into
+unweighted events, mixes the two classes, and stores the exact log-densities of both hypotheses
+with every event. \code{to\_parquet.py} then writes the layout \needle{} reads.
+
+\begin{lstlisting}[language=bash]
+# in an environment with the three_body_decay simulator
+python generate.py --output data/ --n-train 250000 --n-test 100000
+# in the NEEDLE environment
+python to_parquet.py --input data/ --output data/
+\end{lstlisting}
+
+The result is a training file of 500\,000 events (250\,000 per hypothesis) in ten row groups, and
+an independent test file of 200\,000 events. \needle{} reads each row group as a partition, and
+the $k$-fold split is made of contiguous event ranges, which is why the classes are shuffled
+together before writing.
+
+\subsection{Step 2: describe the run}
+
+The configuration names one estimator and how often it is trained.
+
+\begin{lstlisting}[language=yaml]
+# conf/config.yaml
+results_path: "runs/three_body_ratio"
+
+estimators:
+  ratio:
+    model: ratio_classifier        # conf/models/ratio_classifier.yaml
+    datamodule: padded             # conf/datamodules/padded.yaml
+    dataset: three_body_ratio      # conf/datasets/three_body_ratio.yaml
+    trainer: default               # conf/trainers/default.yaml
+    expands:
+      ensembles: {num: 100, aggregation: {method: mean}}
+      folds:     {num: 10,  aggregation: {method: mean}}
+\end{lstlisting}
+
+\begin{lstlisting}[language=yaml]
+# conf/models/ratio_classifier.yaml
+_target_: needle.ml.lightning.models.ratio_classifier.RatioClassifierModule
+hidden_dim: 64
+n_hidden: 4
+lr: 0.002
+lr_decay: 0.8
+\end{lstlisting}
+
+Each network has four hidden layers of 64 units and is trained for 15 epochs. An ensemble member
+is an independently initialised network; a fold holds out a different tenth of the events for
+validation. The product is $100 \times 10 = 1000$ trainings. Scaling the example up or down is a
+matter of changing these two numbers.
+
+\subsection{Step 3: run the orchestrator}
+
+One call starts everything. \code{MainTask} resolves the configuration, builds the graph of
+\cref{fig:walkdag} and runs it.
+
+\begin{lstlisting}[language=Python]
+import needle
+
+needle.run(
+    "MainTask",
+    config_file="conf/config.yaml",
+    results_path="runs/three_body_ratio",
+    workers=20,     # training tasks run at the same time
+)
+\end{lstlisting}
+
+The same run can be started from a shell with either back end:
+
+\begin{lstlisting}[language=bash]
+b2luigi run MainTask --config-file conf/config.yaml \
+    --results-path runs/three_body_ratio --workers 20
+
+law run needle.tasks.law.main.MainTask --config-file conf/config.yaml \
+    --results-path runs/three_body_ratio --workers 20 --local-scheduler
+\end{lstlisting}
+
+\code{train.py} in the example directory wraps the first form and sets the data path. The
+orchestrator skips tasks whose outputs exist, so an interrupted run continues where it stopped.
+To dispatch the trainings to a batch system instead of local workers, pass
+\code{batch\_system="htcondor"} or \code{"slurm"}; this was not exercised for this document.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize, >={Stealth[length=1.8mm]},
+  task/.style={draw=rule, fill=white, rounded corners=2pt, minimum height=5.5mm, inner sep=2.5pt},
+  agg/.style={task, draw=norange, fill=norange!14},
+  train/.style={task, draw=nblue, fill=nblue!12, minimum width=7mm},
+  dots/.style={muted}]
+  \node[task] (main) at (0,0) {\code{MainTask}};
+  \node[agg] (est) at (0,-1.0) {\code{EstimatorTask} \code{ratio}};
+  \node[agg] (sys) at (0,-2.0) {\code{SystematicTask} \code{nominal}};
+  \node[agg] (e0) at (-4.6,-3.3) {\code{EnsembleTask} 0};
+  \node[agg] (e1) at (-0.6,-3.3) {\code{EnsembleTask} 1};
+  \node[dots] (ed) at (2.2,-3.3) {$\cdots$};
+  \node[agg] (e99) at (4.8,-3.3) {\code{EnsembleTask} 99};
+  \draw[->] (main) -- (est); \draw[->] (est) -- (sys);
+  \draw[->] (sys) -- (e0); \draw[->] (sys) -- (e1); \draw[->] (sys) -- (e99);
+  \foreach \e/\cx in {e0/-4.6, e1/-0.6, e99/4.8}{
+    \foreach \k/\dx/\lab in {0/-1.25/0, 1/-0.45/1, 9/1.25/9}{
+      \node[task, minimum width=7mm] (\e f\k) at (\cx+\dx,-4.55) {F\lab};
+      \node[train] (\e t\k) at (\cx+\dx,-5.55) {T};
+      \draw[->] (\e) -- (\e f\k); \draw[->] (\e f\k) -- (\e t\k);
+    }
+    \node[dots] at (\cx+0.4,-4.55) {$\cdots$};
+    \node[dots] at (\cx+0.4,-5.55) {$\cdots$};
+  }
+  \node[muted, anchor=west] at (6.3,-1.0) {};
+  \draw[decorate, decoration={brace, mirror, amplitude=4pt}, muted] (-6.2,-6.0) -- (6.4,-6.0)
+    node[midway, below=5pt, muted] {$100 \times 10 = 1000$ \code{TrainingTask}s, each training one classifier};
+  \node[muted, anchor=east] at (-2.3,-1.0) {aggregation point: systematics};
+  \node[muted, anchor=east] at (-2.3,-2.0) {aggregation point: 100 members};
+  \node[muted, anchor=east] at (-6.0,-3.3) {};
+  \node[muted, anchor=west] at (6.25,-3.3) {$\leftarrow$ 10 folds each};
+\end{tikzpicture}
+\caption{The graph executed in this example. \code{F} is a \code{FoldTask} and \code{T} a
+\code{TrainingTask}. Blue nodes train a network. Orange nodes train nothing: each one
+becomes an aggregation point of the pseudo-model, where the outputs arriving from below are
+averaged. In total 1000 networks are trained and 2103 tasks are scheduled.}
+\label{fig:walkdag}
+\end{figure}
+
+The \NNetworks{} trainings took \TrainHours{} hours with \TrainWorkers{} local workers on one
+20-core node, training on the CPU. All 2103 tasks completed. A single training alone takes about two minutes;
+the rest of the \TaskMinutes{} minutes per task is orchestration overhead and contention between
+the workers, discussed in \cref{sec:limits}. Each checkpoint records its validation loss; over a
+sample of the ensemble it is \ValLossMean{} with a spread of \ValLossStd{}, against
+\ValLossOptimal{} for the exact ratio.
+
+When the last training has finished, \code{MainTask} writes \code{dag\_snapshot.json}. The run
+directory now contains 1000 checkpoints:
+
+\dirtree{%
+.1 runs/three\_body\_ratio/.
+.2 config.yaml.
+.2 dag\_snapshot.json\DTcomment{1000 entries}.
+.2 est\_\_ratio/syst\_\_nominal/.
+.3 ensem\_\_0/.
+.4 fold\_\_0/model.ckpt.
+.4 \dots.
+.4 fold\_\_9/model.ckpt.
+.3 \dots.
+.3 ensem\_\_99/\DTcomment{10 folds each}.
+}
+
+\subsection{Step 4: load the run as one model}
+
+From here on the orchestrator is no longer involved.
+
+\begin{lstlisting}[language=Python]
+import needle
+
+model = needle.load("runs/three_body_ratio")
+print(model.plan)
+\end{lstlisting}
+
+\lstinputlisting[basicstyle=\ttfamily\footnotesize]{sections/plan.txt}
+
+All \NNetworks{} networks have the same fingerprint, so they form a single group. The plan also
+shows the inverted graph: ten folds are averaged into each ensemble member, and one hundred
+members into the estimator.
+
+Using the model is one line per quantity:
+
+\begin{lstlisting}[language=Python]
+s = model(x)                    # classifier score, shape [batch, 1]
+r = model.density_ratio(x)      # r(x) = s / (1 - s)
+per_network = model.members(x)  # [1, 100, 10, batch, 1]: every network separately
+\end{lstlisting}
+
+Here \code{x} is a tensor of shape \code{[batch, 12]} holding the four-vectors. The networks carry
+their own input standardisation, so raw values are passed.
+
+\subsection{Step 5: check that the combined networks do their job}
+
+\code{evaluate.py} loads the run, evaluates the \NTestEvents{} test events and draws the figures
+below. The test events were not used in any training.
+
+\begin{lstlisting}[language=bash]
+python evaluate.py --results runs/three_body_ratio \
+    --test data/three_body_ratio_test.parquet --output figures/
+\end{lstlisting}
+
+\paragraph{Reweighting one hypothesis into the other.}
+\Cref{fig:marginals} is the direct test of $p(x|y=1) = r(x)\,p(x|y=0)$. The blue histogram is the
+$y=0$ sample and the orange one the $y=1$ sample. The green points are the $y=0$ events again,
+each weighted by the pseudo-model's $r(x)$. They follow the orange histogram, including the
+resonance in $m^2_{13}$ that is absent from $y=0$ altogether. The grey line in the lower panels
+uses the exact ratio and shows the best any estimator could do with this sample.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/closure_marginals}
+\caption{Events of $y=0$ weighted by the learned ratio (green) reproduce the distributions of
+$y=1$ (orange) in the three invariant masses and in the energy of the first particle. Lower
+panels: ratio to the $y=1$ histogram; grey uses the exact $r(x)$.}
+\label{fig:marginals}
+\end{figure}
+
+\Cref{fig:dalitz} shows the same test on the Dalitz plane, where the full structure of the decay
+is visible. The reweighted sample acquires the diagonal band of the $s_{13}$ resonance and loses
+the excess at the crossing of the two original bands.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/closure_dalitz}
+\caption{Dalitz plane of the two hypotheses and of the reweighted $y=0$ sample. Right: ratio of
+the reweighted sample to the $y=1$ sample on a coarser grid, for bins with at least 50 events.}
+\label{fig:dalitz}
+\end{figure}
+
+A $\chi^2$ per bin between the reweighted $y=0$ sample and the $y=1$ sample on the Dalitz plane
+summarises the agreement:
+
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Weight applied to the $y=0$ events & $\chi^2$ per bin & Effective sample size \\
+\midrule
+none & \ChiNone & 100\,\% \\
+one network & \ChiSingle & \EssSingle\,\% \\
+pseudo-model (\NNetworks{} networks) & \ChiPseudo & \EssPseudo\,\% \\
+exact $r(x)$ & \ChiTrue & \EssTrue\,\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The effective sample size, $(\sum_i w_i)^2 / \sum_i w_i^2$ as a fraction of the number of events,
+is the price of reweighting: it is set by how different the hypotheses are, and the exact ratio
+pays it too.
+
+\paragraph{Event by event.}
+\Cref{fig:truth} compares the learned $\log r(x)$ with the exact one for every test event. The
+correlation is \CorrPseudo{} for the pseudo-model. The learned ratio flattens where the exact
+ratio is very small, below $\log r \approx -2.5$: these are regions that $y=1$ almost never
+populates, so the classifier sees few examples there. Every network of the ensemble flattens in
+the same way.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/ratio_vs_truth}
+\caption{Learned against exact $\log r(x)$ for the test events, for one network and for the
+pseudo-model. The orange line is perfect agreement.}
+\label{fig:truth}
+\end{figure}
+
+\paragraph{What combining networks buys here.}
+\Cref{fig:accuracy} averages random subsets of the ensemble. The error on $\log r$ is
+\RmseOneMedian{} for one network and \RmseAllMedian{} for all \NNetworks{}: within the scatter
+between subsets, averaging does not improve the accuracy in this example. This should be stated
+plainly, because it is a property of the example and not what one might expect from an ensemble of
+a thousand networks. The networks agree very closely with each other: their scores differ by
+\MemberSpread{} on average, and \cref{fig:truth} shows one network making the same errors as
+the average of all of them. The error is therefore shared. It comes from the architecture, the
+training length and the limited number of events where one hypothesis is rare, and averaging can
+only remove the part of an error that differs from network to network.
+
+Two things follow. First, the test of the pseudo-model here is that it reproduces the correct
+combination efficiently, not that the combination is more accurate than its parts. Second, the
+ensemble still delivers information a single network cannot: the small spread, available from
+\code{model.members(x)}, shows that the estimate does not depend on the initialisation or on
+which tenth of the data was held out. In an analysis where that dependence is large, for example
+with fewer training events or larger networks, the same machinery reduces it.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/accuracy_vs_networks}
+\caption{Accuracy against the number of networks averaged. Line: median over random subsets of
+the ensemble; band: 16th to 84th percentile.}
+\label{fig:accuracy}
+\end{figure}
+
+\subsection{Step 6: the three execution methods on this run}
+
+The same \NNetworks{}-network model was timed with each method on the \EvalDevice{}, with the
+input already on the device (\cref{fig:walkmethods}). Times are milliseconds per call, the median
+of five calls after two warm-up calls.
+
+\begin{center}\small
+\begin{tabular}{@{}\TimingColumns@{}}
+\toprule
+\TimingHeader
+\midrule
+\TimingRows
+\bottomrule
+\end{tabular}
+\end{center}
+
+For small batches the serial method pays for \NNetworks{} separate forward calls
+(\TimingSerialSmallest\,ms), while the vectorised method evaluates all networks in one call
+(\TimingVectorSmallest\,ms). At \TimingLargestBatch{} events the two are close
+(\TimingSerialLargest\,ms against \TimingBestLargest\,ms): the device is saturated either way.
+At that size the activations of \NNetworks{} networks do not fit in the 16\,GB of the card in one
+vectorised call, so the call is split into chunks of networks; the automatic mode sizes the chunks
+from the free memory it measures, and the vectorised mode halves them until the call fits. The
+automatic mode follows the faster method at each batch size. The parallel method could not be
+measured on this node, which has a single GPU; its behaviour on four GPUs is reported in
+\cref{sec:performance}.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.55\linewidth]{figures/execution_methods}
+\caption{Time per call of the pseudo-model of this run for each execution method.}
+\label{fig:walkmethods}
+\end{figure}
