@@ -171,8 +171,8 @@ averaged. In total 1000 networks are trained and 2103 tasks are scheduled.}
 The \NNetworks{} trainings took \TrainHours{} hours with \TrainWorkers{} local workers on one
 20-core node, training on the CPU. All 2103 tasks completed. A single training alone takes about two minutes;
 the rest of the \TaskMinutes{} minutes per task is orchestration overhead and contention between
-the workers, discussed in \cref{sec:limits}. Each checkpoint records its validation loss; over a
-sample of the ensemble it is \ValLossMean{} with a spread of \ValLossStd{}, against
+the workers, discussed in \cref{sec:limits}. Each checkpoint records its validation loss; over the
+\NNetworks{} checkpoints, which are all distinct, it is \ValLossMean{} with a spread of \ValLossStd{}, against
 \ValLossOptimal{} for the exact ratio.
 
 When the last training has finished, \code{MainTask} writes \code{dag\_snapshot.json}. The run
@@ -281,8 +281,8 @@ pays it too.
 \Cref{fig:truth} compares the learned $\log r(x)$ with the exact one for every test event. The
 correlation is \CorrPseudo{} for the pseudo-model. The learned ratio flattens where the exact
 ratio is very small, below $\log r \approx -2.5$: these are regions that $y=1$ almost never
-populates, so the classifier sees few examples there. Every network of the ensemble flattens in
-the same way.
+populates, so the classifier sees few examples there. The single network shown flattens in the same way, and so does the
+average: this error is shared and does not average out.
 
 \begin{figure}[htbp]
 \centering
@@ -293,22 +293,27 @@ pseudo-model. The orange line is perfect agreement.}
 \end{figure}
 
 \paragraph{What combining networks buys here.}
-\Cref{fig:accuracy} averages random subsets of the ensemble. The error on $\log r$ is
-\RmseOneMedian{} for one network and \RmseAllMedian{} for all \NNetworks{}: within the scatter
-between subsets, averaging does not improve the accuracy in this example. This should be stated
-plainly, because it is a property of the example and not what one might expect from an ensemble of
-a thousand networks. The networks agree very closely with each other: their scores differ by
-\MemberSpread{} on average, and \cref{fig:truth} shows one network making the same errors as
-the average of all of them. The error is therefore shared. It comes from the architecture, the
-training length and the limited number of events where one hypothesis is rare, and averaging can
-only remove the part of an error that differs from network to network.
+\Cref{fig:accuracy} averages random subsets of the ensemble. A single network has an error on
+$\log r$ of \RmseOneMedian{} at the median, and between 0.200 and 0.219 for the central 68\,\% of
+networks. Averaging brings this to \RmseAllMedian{}, a reduction of about 7\,\%, and removes the
+dependence on which networks were drawn. The gain is reached with about ten networks; from ten to
+\NNetworks{} the curve is flat. The closure $\chi^2$ per bin behaves in the same way, from 1.61
+for a typical single network to \ChiPseudo{}.
+
+This should be stated plainly: in this example a thousand networks are not measurably more accurate
+than ten, and a fortunate single network can match the average. The network drawn for
+\cref{fig:truth} and for the table above is such a case, with an error of \RmseSingle{}. The
+reason is that the networks agree closely: their scores differ by \MemberSpread{} on average,
+while the error that remains after averaging is common to all of them. It comes from the
+architecture, the training length and the small number of events where one hypothesis is rare,
+and averaging can only remove the part of an error that differs from network to network.
 
 Two things follow. First, the test of the pseudo-model here is that it reproduces the correct
-combination efficiently, not that the combination is more accurate than its parts. Second, the
-ensemble still delivers information a single network cannot: the small spread, available from
-\code{model.members(x)}, shows that the estimate does not depend on the initialisation or on
-which tenth of the data was held out. In an analysis where that dependence is large, for example
-with fewer training events or larger networks, the same machinery reduces it.
+combination efficiently, not that a larger ensemble is always more accurate. Second, the ensemble
+delivers what a single network cannot: a result that does not depend on the luck of one
+initialisation or of one held-out tenth of the data, and, through \code{model.members(x)}, a
+measurement of how large that dependence is. In an analysis where it is large, for example with
+fewer training events or larger networks, the same machinery reduces it.
 
 \begin{figure}[htbp]
 \centering
