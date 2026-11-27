@@ -346,9 +346,8 @@ For small batches the serial method pays for \NNetworks{} separate forward calls
 At that size the activations of \NNetworks{} networks do not fit in the 16\,GB of the card in one
 vectorised call, so the call is split into chunks of networks; the automatic mode sizes the chunks
 from the free memory it measures, and the vectorised mode halves them until the call fits. The
-automatic mode follows the faster method at each batch size. The parallel method could not be
-measured on this node, which has a single GPU; its behaviour on four GPUs is reported in
-\cref{sec:performance}.
+automatic mode follows the faster method at each batch size. This node has a single GPU; the
+parallel method is measured on the same run in the next step.
 
 \begin{figure}[htbp]
 \centering
@@ -356,3 +355,63 @@ measured on this node, which has a single GPU; its behaviour on four GPUs is rep
 \caption{Time per call of the pseudo-model of this run for each execution method.}
 \label{fig:walkmethods}
 \end{figure}
+
+\subsection{Step 7: the same run on several GPUs}
+\label{sec:walkdevices}
+
+Passing \code{devices=} splits the networks into one shard per GPU. Each shard holds its share of
+the stacked weights and runs under the chosen execution method, so with the vectorised or
+automatic method the networks are vectorised \emph{within} each GPU while the GPUs work at the same
+time.
+
+\begin{lstlisting}[language=Python]
+model = needle.load("runs/three_body_ratio", devices=4)
+s = model(x)        # same result, same member order
+\end{lstlisting}
+
+To compare like with like, \code{time\_devices.py} loads the same \NNetworks{}-network run with
+each method on one, two and four cards of a node with four Tesla V100 (32\,GB), and times it as in
+step 6. The one-card rows are the baseline on the same hardware, so the P100 numbers of step 6 are
+not mixed in. \Cref{tab:walkdevices} and \cref{fig:walkdevices} give the result; the outputs of
+all nine configurations agree to $2\times10^{-7}$.
+
+\begin{table}[htbp]
+\centering\small
+\input{sections/devices_table}
+\caption{Time per call in milliseconds of the \NNetworks{}-network pseudo-model on Tesla V100
+cards, by batch size in events. Last rows: time of the automatic method on one card divided by its
+time on two and four cards.}
+\label{tab:walkdevices}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/execution_devices}
+\caption{Time per call of the pseudo-model of this run on one, two and four Tesla V100 cards, for
+each execution method.}
+\label{fig:walkdevices}
+\end{figure}
+
+Three observations.
+
+\begin{description}[leftmargin=1.5em, style=nextline]
+\item[Vectorising across GPUs scales once one card is busy.]
+  From 16\,384 events upwards four cards are 3.6 to 3.8 times faster than one, and two cards 1.9
+  to 2.0 times. The largest workload, \NNetworks{} networks on 131\,072 events, takes 0.30\,s on
+  four cards against 1.13\,s vectorised and 3.47\,s serial on one.
+\item[Small batches become slower.]
+  Copying the batch to every card and collecting the outputs costs 6 to 8\,ms per call. At 256
+  events one card needs 3\,ms, so four cards are 2.7 times slower. The break-even is near 1\,000
+  events for this model. The number of devices is not chosen automatically
+  (\cref{sec:limits}).
+\item[On this card vectorising pays at every batch size.]
+  On one V100 the vectorised method is 68 times faster than the serial one at 256 events and
+  still 3 times faster at 131\,072, whereas on the P100 of step 6 the two met at large batches.
+  The vectorised method does the same work in 8.6\,ns per network and event on the V100 against
+  18\,ns on the P100; the serial method did not speed up with the newer card. The reason was not
+  investigated.
+\end{description}
+
+Loading the run, which the timings exclude, took about 10\,s for \NNetworks{} checkpoints in
+every configuration once the files were in the file-system cache, and about a minute the first
+time.
