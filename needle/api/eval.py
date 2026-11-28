@@ -43,9 +43,10 @@ def load_snapshot(
 ) -> _EstimatorSnapshot:
     """Load a snapshot and unflatten the checkpoints of the given estimator.
 
-    Each key is a urlencoded query string ``est=<estimator>&syst=<systematic>&ensem=<ensemble>
-    &fold=<fold_index>`` (see `needle.tasks.base.estimator.BaseEstimatorTask.input_model_paths`
-    and `needle.tasks.base.main.BaseMainTask.snapshot_as_dict`).
+    Each key is a urlencoded query string
+    ``est=<estimator>&syst=<systematic>&ensem=<ensemble>&fold=<fold_index>``
+    (see `needle.tasks.base.estimator.BaseEstimatorTask.input_model_paths` and
+    `needle.tasks.base.main.BaseMainTask.snapshot_as_dict`).
 
     Args:
         results_path: Directory containing the snapshot file.
@@ -56,7 +57,7 @@ def load_snapshot(
         A nested mapping.
 
     For example::
-    ```
+
         {
             "nominal": {
                 0: {0: "checkpoints/nominal_0_0.ckpt", 1: "checkpoints/nominal_0_1.ckpt"},
@@ -66,7 +67,6 @@ def load_snapshot(
                 0: {0: "checkpoints/shifted_0_0.ckpt"},
             },
         }
-    ```
 
     The keys are `systematic` names, `ensemble` indices, and `fold` indices,
     respectively. The innermost values are checkpoint paths.

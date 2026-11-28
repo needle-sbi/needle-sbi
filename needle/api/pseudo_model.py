@@ -729,7 +729,8 @@ class PseudoModel(nn.Module):
         """Evaluate every model and aggregate.
 
         Args:
-            *args, **kwargs: Passed to every leaf model.
+            *args: Passed to every leaf model.
+            **kwargs: Passed to every leaf model.
             return_std: Also return the spread between the siblings of the outermost aggregation.
                 Spreads of the inner levels are not propagated.
             systematics: Restrict the aggregation to these systematics (default: all trained).
