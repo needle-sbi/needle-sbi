@@ -26,6 +26,7 @@ from torch.func import functional_call, vmap
 
 from needle.api.aggregation import aggregate_siblings
 from needle.api.config import load_config
+from needle.ml.uncertainty import WeightPosterior, posterior_from_checkpoint
 from needle.utils.config_schema import AggregationSpec, EstimatorConfig, MainConfig
 from needle.utils.config_utils import hydra_instantiate, merge_systematic_config
 from needle.utils.logging import ColorFormatter
@@ -152,15 +153,24 @@ def _checkpoint_scores(checkpoint: Dict[str, Any]) -> Dict[str, float]:
     return scores
 
 
-def load_leaf_model(
+class LoadedLeaf(NamedTuple):
+    """One checkpoint, ready for evaluation."""
+
+    model: nn.Module  # frozen, in eval mode
+    scores: Dict[str, float]  # see `_checkpoint_scores`
+    posterior: Optional[WeightPosterior]  # the weight posterior of an uncertainty method, named as in `model`
+
+
+def load_leaf(
     model_config: Any,
     dataset_config: Any,
     ckpt_path: str,
     device: torch.device,
     input_models: Optional[Dict[str, str]] = None,
-) -> Tuple[nn.Module, Dict[str, float]]:
+) -> LoadedLeaf:
     """Load one checkpoint into a frozen, eval-mode model on `device`, together with the scores
-    its training recorded (see `_checkpoint_scores`).
+    its training recorded (see `_checkpoint_scores`) and, if the run used an uncertainty method
+    (`needle.ml.uncertainty`), the posterior over the model's weights.
 
     `input_models` is the upstream-checkpoint map an estimator with ``requires`` was trained with;
     it is only passed on when given, so models without upstream estimators are built as before.
@@ -177,6 +187,7 @@ def load_leaf_model(
     checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
     state_dict = checkpoint.get("state_dict", checkpoint)
     lightning_module.load_state_dict(_clean_state_dict(state_dict, lightning_module))
+    posterior = posterior_from_checkpoint(checkpoint) if isinstance(checkpoint, dict) else None
 
     # Unwrap the Lightning module so `forward()` matches the raw model's signature.
     if isinstance(lightning_module, L.LightningModule) and hasattr(lightning_module, "model"):
@@ -184,6 +195,8 @@ def load_leaf_model(
             raise ValueError(f"LightningModule {lightning_module} does not wrap around a torch.nn.Module")
 
         model = lightning_module.model
+        if posterior is not None:  # the posterior was collected on the Lightning module
+            posterior = posterior.subset("model")
     else:
         model = lightning_module  # fallback in case lightning_module actually torch module
 
@@ -192,7 +205,19 @@ def load_leaf_model(
     for param in model.parameters():
         param.requires_grad = False
 
-    return model, _checkpoint_scores(checkpoint)
+    return LoadedLeaf(model, _checkpoint_scores(checkpoint), posterior)
+
+
+def load_leaf_model(
+    model_config: Any,
+    dataset_config: Any,
+    ckpt_path: str,
+    device: torch.device,
+    input_models: Optional[Dict[str, str]] = None,
+) -> Tuple[nn.Module, Dict[str, float]]:
+    """The model and scores of `load_leaf`."""
+    leaf = load_leaf(model_config, dataset_config, ckpt_path, device, input_models)
+    return leaf.model, leaf.scores
 
 
 def _module_device(module: nn.Module) -> torch.device:

@@ -21,6 +21,7 @@ import needle
 from needle.api.eval import Estimator
 from needle.api.graph import read_dag
 from needle.api.pseudo_model import PseudoModel, _fingerprint, _Group, _ShardedGroup
+from needle.ml.uncertainty import CHECKPOINT_KEY, SWAGPosterior
 from needle.utils.config_schema import MainConfig
 from needle.utils.config_utils import hydra_instantiate, merge_systematic_config
 
@@ -31,6 +32,20 @@ def weighted_by_score(outputs: List[torch.Tensor], metrics: Optional[List[float]
     weights = torch.tensor([1.0 / m for m in metrics or [1.0] * len(outputs)], dtype=stacked.dtype)
     weights = (weights / weights.sum()).reshape(-1, *([1] * (stacked.dim() - 1)))
     return (stacked * weights).sum(dim=0), stacked.std(dim=0)
+
+
+def _swag_state(module: torch.nn.Module, n_snapshots: int = 6) -> Dict[str, Any]:
+    """A SWAG posterior around the weights of `module`, as if training had moved around them."""
+    posterior = SWAGPosterior(rank=4)
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(n_snapshots):
+        posterior.update(
+            {
+                name: parameter + 0.05 * torch.randn(parameter.shape, generator=generator)
+                for name, parameter in module.named_parameters()
+            }
+        )
+    return posterior.state_dict()
 
 
 def _write_run(
@@ -68,13 +83,13 @@ def _write_run(
                     directory = results_path / f"est__{name}/syst__{systematic}/ensem__{ensemble}/fold__{fold}"
                     directory.mkdir(parents=True)
                     score = score * 0.7 + 0.05 * fold  # distinct, not monotonic in the leaf order
-                    torch.save(
-                        {
-                            "state_dict": module.state_dict(),
-                            "callbacks": {"mc": {"monitor": "val_loss", "best_model_score": torch.tensor(score)}},
-                        },
-                        directory / "model.ckpt",
-                    )
+                    checkpoint = {
+                        "state_dict": module.state_dict(),
+                        "callbacks": {"mc": {"monitor": "val_loss", "best_model_score": torch.tensor(score)}},
+                    }
+                    if estimator.expands.ensembles.uncertainty.method == "swag":
+                        checkpoint[CHECKPOINT_KEY] = {"method": "swag", "state": _swag_state(module)}
+                    torch.save(checkpoint, directory / "model.ckpt")
                     snapshot[key] = str(directory / "model.ckpt")
 
     with open(results_path / "dag_snapshot.json", "w") as f:
@@ -378,3 +393,90 @@ class TestPseudoModel:
             needle.load(path, estimator="nope")
         with pytest.raises(ValueError, match="execution"):
             needle.load(path, execution="threaded")  # type: ignore[arg-type]
+
+
+SWAG_OVERRIDES = [
+    "estimators.model_A.expands.ensembles.uncertainty.method=swag",
+    "estimators.model_A.expands.ensembles.uncertainty.samples=5",
+]
+
+
+@pytest.fixture()
+def swag_run(tmp_path: Path, config_factory: Callable[..., MainConfig]) -> Tuple[Path, MainConfig]:
+    config = config_factory(SWAG_OVERRIDES)
+    _write_run(tmp_path, config)
+    return tmp_path, config
+
+
+class TestWeightSamples:
+    def test_samples_add_an_axis_and_are_averaged_per_leaf(self, swag_run: Tuple[Path, MainConfig]) -> None:
+        path, config = swag_run
+        model = PseudoModel(path, estimators="model_A", device="cpu")
+        x = torch.randn(4, 3, _n_features(config))
+
+        members = model.members(x)
+        assert members.shape[:4] == (1, 2, 2, 5)  # [systematic, ensemble, fold, sample]
+        assert "x 5 weight samples (swag)" in model.plan
+        assert len(model.groups) == 1 and len(model.groups[0]) == 20  # samples are ordinary group members
+        assert torch.allclose(model(x), members.mean(dim=(0, 1, 2, 3)), atol=1e-6)
+
+    @pytest.mark.parametrize("execution", ["sequential", "vectorized"])
+    def test_execution_methods_agree(self, swag_run: Tuple[Path, MainConfig], execution: str) -> None:
+        path, config = swag_run
+        x = torch.randn(4, 3, _n_features(config))
+        reference = PseudoModel(path, estimators="model_A", device="cpu", execution="sequential").members(x)
+        assert torch.allclose(
+            PseudoModel(path, estimators="model_A", device="cpu", execution=execution).members(x), reference, atol=1e-5
+        )
+
+    def test_samples_are_reproducible_per_seed(self, swag_run: Tuple[Path, MainConfig]) -> None:
+        path, config = swag_run
+        x = torch.randn(4, 3, _n_features(config))
+        first = PseudoModel(path, estimators="model_A", device="cpu", seed=1).members(x)
+        assert torch.equal(first, PseudoModel(path, estimators="model_A", device="cpu", seed=1).members(x))
+        assert not torch.equal(first, PseudoModel(path, estimators="model_A", device="cpu", seed=2).members(x))
+
+    def test_zero_samples_or_zero_scale_give_the_trained_weights(self, swag_run: Tuple[Path, MainConfig]) -> None:
+        path, config = swag_run
+        x = torch.randn(4, 3, _n_features(config))
+        trained = PseudoModel(path, estimators="model_A", device="cpu", samples=0)
+        sampled = PseudoModel(path, estimators="model_A", device="cpu")
+        assert trained.members(x).shape[:3] == (1, 2, 2)
+        assert trained.members(x).dim() == sampled.members(x).dim() - 1  # no sample axis
+
+        # With scale 0 every sample is the SWAG mean: no spread within a network.
+        at_mean = PseudoModel(path, estimators="model_A", device="cpu", scale=0.0).uncertainty(x)
+        assert torch.allclose(at_mean.within, torch.zeros_like(at_mean.within), atol=1e-6)
+
+    def test_uncertainty_decomposes_into_within_and_between(self, swag_run: Tuple[Path, MainConfig]) -> None:
+        path, config = swag_run
+        model = PseudoModel(path, estimators="model_A", device="cpu", samples=8)
+        x = torch.randn(4, 3, _n_features(config))
+
+        members = model.members(x).flatten(0, 2)  # [network, sample, ...]
+        result = model.uncertainty(x)
+        within2 = members.var(dim=1).mean(dim=0)
+        between2 = (members.mean(dim=1).var(dim=0) - within2 / 8).clamp_min(0)
+        assert torch.allclose(result.mean, members.mean(dim=(0, 1)), atol=1e-6)
+        assert torch.allclose(result.within, within2.sqrt(), atol=1e-6)
+        assert torch.allclose(result.between, between2.sqrt(), atol=1e-6)
+        assert torch.allclose(result.std, (within2 + between2).sqrt(), atol=1e-6)
+        assert bool((result.within > 0).all())
+
+        doubled = model.uncertainty(x, transform=lambda y: 2 * y)
+        assert torch.allclose(doubled.std, 2 * result.std, atol=1e-5)
+
+    def test_uncertainty_without_samples_is_the_spread_between_networks(self, run_dir: Tuple[Path, MainConfig]) -> None:
+        path, config = run_dir
+        model = PseudoModel(path, estimators="model_A", device="cpu")
+        x = torch.randn(4, 3, _n_features(config))
+        result = model.uncertainty(x)
+        members = model.members(x).flatten(0, 2)
+        assert torch.allclose(result.std, members.std(dim=0), atol=1e-6)
+        assert torch.equal(result.within, torch.zeros_like(result.within))
+
+    def test_samples_without_a_posterior_raise(self, run_dir: Tuple[Path, MainConfig]) -> None:
+        with pytest.raises(ValueError, match="needs a weight posterior"):
+            PseudoModel(run_dir[0], estimators="model_A", device="cpu", samples=3)
+        with pytest.raises(ValueError, match="must not be negative"):
+            PseudoModel(run_dir[0], estimators="model_A", device="cpu", samples=-1)

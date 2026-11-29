@@ -41,6 +41,7 @@ class PaddedDaskDataset(IterableDataset, PaddedDatasetBase):
         self.shuffle_partitions = shuffle_partitions
         self.shuffle_events = shuffle_events
         self.random_seed = random_seed
+        self._n_passes = 0  # completed or started passes over the data, see `__iter__`
         self.kfold = kfold
 
         self.feature_names = features.fields
@@ -52,7 +53,10 @@ class PaddedDaskDataset(IterableDataset, PaddedDatasetBase):
         Yields:
             tuple: A tuple (features, labels) of torch Tensors with shape (P, F)
         """
-        rng = np.random.default_rng(self.random_seed)
+        # A new order for every pass over the data: seeding with `random_seed` alone would present
+        # the events in the same order in every epoch.
+        rng = np.random.default_rng([self.random_seed, self._n_passes])
+        self._n_passes += 1
 
         if self.kfold:
             if self.shuffle_partitions:

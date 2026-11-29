@@ -15,6 +15,7 @@ import torch
 from lightning.pytorch.loggers import MLFlowLogger
 from omegaconf import OmegaConf
 
+from needle.ml.uncertainty import build_callback
 from needle.tasks.mixins.hydra import HydraParamsMixin
 from needle.utils.config_schema import EstimatorConfig, SystematicConfig
 from needle.utils.config_utils import (
@@ -254,6 +255,13 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
             trainer_config,
             logger=self.mlflow_logger,
         )
+        # The uncertainty method of the estimator, if one is turned on, observes this training and
+        # stores its weight posterior in the checkpoint. It goes first so that a `ModelCheckpoint`
+        # saving at the end of an epoch already sees that epoch's update.
+        uncertainty_callback = build_callback(self.estimator_config.expands.ensembles.uncertainty)
+        if uncertainty_callback is not None:
+            trainer.callbacks.insert(0, uncertainty_callback)  # type: ignore[attr-defined]
+
         trainer.fit(model=model, datamodule=data_module)
 
         checkpoint_path = Path(self.output()["ckpt"].path)

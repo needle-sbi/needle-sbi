@@ -10,6 +10,11 @@
    aggregated by reducing those axes. Estimators that are not rectangular, or that use a custom
    aggregation callable, are aggregated by walking the tree with `aggregate_siblings` instead.
 
+If the run was trained with an uncertainty method (`needle.ml.uncertainty`), step 1 replaces every
+leaf by several networks whose weights are drawn from the leaf's weight posterior. They are ordinary
+members of the groups, and add a ``sample`` axis behind ``fold``. `PseudoModel.uncertainty` turns
+the spread along these axes into an uncertainty of the output.
+
 Use `needle.load` to build one.
 """
 
@@ -18,17 +23,31 @@ from __future__ import annotations
 import copy
 import math
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union, get_args
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    get_args,
+)
 
 import torch
 import torch.nn as nn
 from torch.func import functional_call, vmap
 
 from needle.api.aggregation import aggregate_siblings
-from needle.api.eval import Estimator, _Node, _resolve_devices, load_leaf_model
-from needle.api.graph import DAG, EstimatorNode, Leaf, read_dag
+from needle.api.eval import Estimator, _Node, _resolve_devices, load_leaf
+from needle.api.graph import DAG, EstimatorNode, read_dag
 from needle.api.ratio import density_ratio
+from needle.ml.uncertainty import WeightPosterior
 from needle.utils.config_schema import AggregationSpec
 from needle.utils.config_utils import merge_systematic_config
 from needle.utils.logging import ColorFormatter
@@ -45,6 +64,40 @@ _MEMORY_FRACTION = 0.5  # share of the free device memory one vmap chunk may use
 _VMAP_MARGIN = 0.9  # vmap must beat the loop by this factor to be chosen: on a tie the loop needs less memory
 
 Output = Union[torch.Tensor, Dict[str, torch.Tensor]]
+
+
+class Uncertainty(NamedTuple):
+    """The output of a run with its uncertainty, see `PseudoModel.uncertainty`.
+
+    All four tensors have the shape of one network's output, ``[batch, ...]``.
+    """
+
+    mean: torch.Tensor  # average over every network and weight sample
+    std: torch.Tensor  # total uncertainty: sqrt(within**2 + between**2)
+    within: torch.Tensor  # spread of the weight samples around their network, averaged over the networks
+    between: torch.Tensor  # spread between the trained networks
+
+
+def _sampled_models(
+    model: nn.Module, posterior: WeightPosterior, n_samples: int, scale: float, seed: int
+) -> List[nn.Module]:
+    """`n_samples` copies of `model` whose weights are draws from `posterior`, reproducible for a `seed`."""
+    parameters = dict(model.named_parameters())
+    unknown = [name for name in posterior.names() if name not in parameters]
+    if unknown:
+        raise ValueError(f"The weight posterior names parameters the model does not have: {unknown[:3]}")
+
+    generator = torch.Generator().manual_seed(seed)
+    samples = []
+    for _ in range(n_samples):
+        copy_ = copy.deepcopy(model)
+        own = dict(copy_.named_parameters())
+        with torch.no_grad():
+            for name, value in posterior.sample(generator=generator, scale=scale).items():
+                own[name].copy_(value)
+        samples.append(copy_)
+
+    return samples
 
 
 def _fingerprint(model: nn.Module) -> Tuple[Any, ...]:
@@ -433,6 +486,11 @@ class PseudoModel(nn.Module):
             returned as a ``{name: tensor}`` dict.
         chunk_size: Vectorise at most this many members of a group at once, to bound memory. "auto"
             lowers it further if the free device memory requires.
+        samples: Weight samples drawn per trained network, for a run trained with an uncertainty
+            method (``expands.ensembles.uncertainty`` in the config). Defaults to the number in the
+            config. 0 evaluates the trained weights only, as for a run without a method.
+        scale: Multiplies the covariance the weight samples are drawn with. Defaults to the config.
+        seed: Seed of the weight samples. The same seed gives the same model.
 
     Examples:
         >>> import needle
@@ -440,6 +498,7 @@ class PseudoModel(nn.Module):
         >>> y = model(x)
         >>> y, std = model(x, return_std=True)
         >>> per_model = model.members(x)        # [systematic, ensemble, fold, batch, ...]
+        >>> mean, std, within, between = model.uncertainty(x)
         >>> print(model.plan)
 
     Inputs are passed unchanged to every leaf model, so a model whose ``forward`` takes several
@@ -457,8 +516,14 @@ class PseudoModel(nn.Module):
         chunk_size: Optional[int] = None,
         snapshot_file: str = "dag_snapshot.json",
         devices: Optional[Union[int, Sequence[Union[str, torch.device]]]] = None,
+        samples: Optional[int] = None,
+        scale: Optional[float] = None,
+        seed: int = 0,
     ) -> None:
         super().__init__()
+
+        if samples is not None and samples < 0:
+            raise ValueError(f"`samples` must not be negative, got {samples}")
 
         if execution not in _EXECUTIONS:
             raise ValueError(f"Unknown execution mode: {execution!r}. Expected one of {_EXECUTIONS}.")
@@ -479,7 +544,9 @@ class PseudoModel(nn.Module):
         # estimator -> one (group index, position in group) per leaf, in `EstimatorNode.leaves` order
         self._slots: Dict[str, List[Tuple[int, int]]] = {}
         self._scores: Dict[str, List[Dict[str, float]]] = {}
-        self._compile(chunk_size, len(placement))
+        # estimator -> weight samples per leaf; 0 if its leaves are evaluated with their trained weights
+        self._n_samples: Dict[str, int] = {}
+        self._compile(chunk_size, len(placement), samples, scale, seed)
 
         self.to(placement[0])
         for group in self.groups:
@@ -499,10 +566,12 @@ class PseudoModel(nn.Module):
 
         return names
 
-    def _compile(self, chunk_size: Optional[int], n_devices: int) -> None:
+    def _compile(
+        self, chunk_size: Optional[int], n_devices: int, samples: Optional[int], scale: Optional[float], seed: int
+    ) -> None:
         cpu = torch.device("cpu")
-        members: Dict[Tuple[Any, ...], List[Tuple[Leaf, nn.Module]]] = {}
-        location: Dict[str, Tuple[Tuple[Any, ...], int]] = {}
+        members: Dict[Tuple[Any, ...], List[Tuple[str, nn.Module]]] = {}
+        location: Dict[str, List[Tuple[Tuple[Any, ...], int]]] = {}
 
         for name in self._outputs:
             node = self.dag.estimators[name]
@@ -510,29 +579,55 @@ class PseudoModel(nn.Module):
             input_models = self.dag.input_models(name)
             self._scores[name] = []
 
+            uncertainty = node.config.expands.ensembles.uncertainty
+            n_samples = samples if samples is not None else (uncertainty.samples if uncertainty.method else 0)
+            sample_scale = scale if scale is not None else uncertainty.scale
+            self._n_samples[name] = n_samples
+
             for leaf in node.leaves:
                 config = configs[leaf.systematic]
-                model, scores = load_leaf_model(
-                    config.model_override, config.dataset_override, leaf.checkpoint, cpu, input_models
+                loaded = load_leaf(config.model_override, config.dataset_override, leaf.checkpoint, cpu, input_models)
+                self._scores[name].append(loaded.scores)
+
+                if n_samples == 0:
+                    models = [loaded.model]
+                elif loaded.posterior is None:
+                    raise ValueError(
+                        f"`samples={n_samples}` needs a weight posterior, but {leaf.checkpoint} has none. Train the "
+                        f"estimator {name!r} with `expands.ensembles.uncertainty.method` set, or pass `samples=0`."
+                    )
+                else:
+                    leaf_seed = zlib.crc32(f"{seed}&{leaf.key}".encode())
+                    models = _sampled_models(loaded.model, loaded.posterior, n_samples, sample_scale, leaf_seed)
+
+                location[leaf.key] = []
+                for i, model in enumerate(models):
+                    fingerprint = _fingerprint(model)
+                    group = members.setdefault(fingerprint, [])
+                    location[leaf.key].append((fingerprint, len(group)))
+                    group.append((f"{leaf.key}&sample={i}" if n_samples else leaf.key, model))
+
+            if n_samples and any(isinstance(m, nn.modules.batchnorm._BatchNorm) for m in loaded.model.modules()):
+                logger.warning(
+                    f"Estimator {name!r} uses batch normalisation: its running statistics belong to the trained "
+                    "weights and are not recomputed for the sampled weights."
                 )
-                fingerprint = _fingerprint(model)
-                group = members.setdefault(fingerprint, [])
-                location[leaf.key] = (fingerprint, len(group))
-                group.append((leaf, model))
-                self._scores[name].append(scores)
 
         group_index = {fingerprint: i for i, fingerprint in enumerate(members)}
         for group in members.values():
-            keys, models = [leaf.key for leaf, _ in group], [model for _, model in group]
+            keys, models = [key for key, _ in group], [model for _, model in group]
             n_shards = min(n_devices, len(models))
             if n_shards > 1:
                 self.groups.append(_ShardedGroup(keys, models, self.execution, chunk_size, n_shards))
             else:
                 self.groups.append(_Group(keys, models, self.execution, chunk_size))
 
+        # Leaf-major order: all samples of the first leaf, then all of the second, ...
         for name in self._outputs:
             self._slots[name] = [
-                (group_index[location[leaf.key][0]], location[leaf.key][1]) for leaf in self.dag.estimators[name].leaves
+                (group_index[fingerprint], position)
+                for leaf in self.dag.estimators[name].leaves
+                for fingerprint, position in location[leaf.key]
             ]
 
         n_models = sum(len(slots) for slots in self._slots.values())
@@ -571,8 +666,11 @@ class PseudoModel(nn.Module):
             node = self.dag.estimators[name]
             used = sorted({g for g, _ in self._slots[name]})
             layout = "x".join(map(str, node.shape)) if node.shape else "ragged"
+            n_samples = self._n_samples[name]
+            sampled = f" x {n_samples} weight samples ({node.config.expands.ensembles.uncertainty.method})"
             lines.append(
-                f"  estimator {name!r}: {len(node.leaves)} models [systematics x ensembles x folds = {layout}] "
+                f"  estimator {name!r}: {len(node.leaves)} models [systematics x ensembles x folds = {layout}]"
+                f"{sampled if n_samples else ''} "
                 f"in group(s) {used}; folds: {node.fold_aggregation.method}, "
                 f"ensembles: {node.ensemble_aggregation.method}, systematics: {node.systematic_aggregation.method}"
                 f"{' (tree walk)' if not self._reducible(node) else ''}"
@@ -601,7 +699,9 @@ class PseudoModel(nn.Module):
         return value.to(self.device) if isinstance(value, torch.Tensor) else value
 
     def _leaf_outputs(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Dict[str, torch.Tensor]:
-        """Evaluate every needed group once; per estimator, the outputs of its leaves ``[n_leaves, ...]``."""
+        """Evaluate every needed group once; per estimator, the outputs of its leaves ``[n_leaves, ...]``,
+        or ``[n_leaves * n_samples, ...]`` (all samples of a leaf together) if its weights are sampled.
+        """
         args = tuple(self._to_device(arg) for arg in args)
         kwargs = {name: self._to_device(value) for name, value in kwargs.items()}
         needed = sorted({g for name in self._outputs for g, _ in self._slots[name]})
@@ -640,7 +740,14 @@ class PseudoModel(nn.Module):
     def _aggregate(
         self, node: EstimatorNode, outputs: torch.Tensor, systematics: List[str]
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Fold -> ensemble -> systematic aggregation of one estimator's leaf outputs."""
+        """Fold -> ensemble -> systematic aggregation of one estimator's leaf outputs.
+
+        The weight samples of a leaf, if any, are averaged first: they stand for that one leaf.
+        """
+        outputs = self._per_leaf(node, outputs)
+        if self._n_samples[node.name]:
+            outputs = outputs.mean(dim=1)
+
         keep = [i for i, leaf in enumerate(node.leaves) if leaf.systematic in systematics]
         if len(keep) != len(node.leaves):
             outputs = outputs[torch.tensor(keep, device=outputs.device)]
@@ -679,17 +786,24 @@ class PseudoModel(nn.Module):
         result, std = _aggregate_nodes(systematic_nodes, node.systematic_aggregation)
         return result.output, std
 
+    def _per_leaf(self, node: EstimatorNode, outputs: torch.Tensor) -> torch.Tensor:
+        """``[n_leaves, n_samples, ...]`` if the weights of `node` are sampled, else `outputs` unchanged."""
+        n_samples = self._n_samples[node.name]
+        return outputs.reshape(len(node.leaves), n_samples, *outputs.shape[1:]) if n_samples else outputs
+
     @torch.no_grad()
     def members(self, *args: Any, systematics: Optional[Sequence[str]] = None, **kwargs: Any) -> Output:
         """The un-aggregated outputs of every leaf model.
 
         Returns ``[systematic, ensemble, fold, ...]`` for a rectangular estimator and ``[leaf, ...]``
         (in `EstimatorNode.leaves` order) otherwise; a ``{name: tensor}`` dict for several estimators.
+        If the weights are sampled, a ``sample`` axis follows ``fold`` (or ``leaf``).
         """
         result: Dict[str, torch.Tensor] = {}
 
         for name, outputs in self._leaf_outputs(args, kwargs).items():
             node = self.dag.estimators[name]
+            outputs = self._per_leaf(node, outputs)
             selected = self._selection(node, systematics)
             keep = [i for i, leaf in enumerate(node.leaves) if leaf.systematic in selected]
             if len(keep) != len(node.leaves):
@@ -697,6 +811,70 @@ class PseudoModel(nn.Module):
             if node.shape is not None:
                 outputs = outputs.reshape(len(selected), node.shape[1], node.shape[2], *outputs.shape[1:])
             result[name] = outputs
+
+        return result[self._outputs[0]] if len(self._outputs) == 1 else result
+
+    @torch.no_grad()
+    def uncertainty(
+        self,
+        *args: Any,
+        transform: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+        systematics: Optional[Sequence[str]] = None,
+        **kwargs: Any,
+    ) -> Union[Uncertainty, Dict[str, Uncertainty]]:
+        """The output of the run and its uncertainty, from the spread of the networks.
+
+        Every trained network :math:`n` (each ensemble member and fold of the selected systematics)
+        contributes its outputs :math:`y_{nm}` for :math:`M` weight samples :math:`m`. With
+        :math:`\\mu_n` and :math:`\\sigma_n^2` the mean and variance over the samples of network
+        :math:`n`, the uncertainty is the variance of the mixture of the networks' posteriors:
+
+        .. math::
+
+            \\sigma^2 = \\underbrace{\\frac{1}{N}\\sum_n \\sigma_n^2}_{\\text{within}^2}
+                     + \\underbrace{\\operatorname{Var}_n[\\mu_n]}_{\\text{between}^2} .
+
+        ``between`` is corrected for the noise the finite number of samples adds to each
+        :math:`\\mu_n` (by :math:`\\text{within}^2 / M`). For a run without weight samples ``within``
+        is zero and ``std`` is the spread between the networks.
+
+        This is the spread of a single network around the average, i.e. how far a network trained
+        the same way may lie from the output. It does not shrink as networks are added, and it
+        cannot see an error that all networks have in common.
+
+        Args:
+            *args: Passed to every leaf model.
+            transform: Applied to the output of every network before any statistics, e.g.
+                `needle.log_density_ratio` to get the uncertainty of :math:`\\log r(x)`. The returned
+                ``mean`` is then the mean of the transformed outputs.
+            systematics: Restrict to these systematics (default: all trained).
+            **kwargs: Passed to every leaf model.
+
+        Returns:
+            An `Uncertainty` ``(mean, std, within, between)``; a ``{name: Uncertainty}`` dict for
+            several estimators.
+        """
+        result: Dict[str, Uncertainty] = {}
+
+        for name, outputs in self._leaf_outputs(args, kwargs).items():
+            node = self.dag.estimators[name]
+            n_samples = self._n_samples[name]
+            selected = self._selection(node, systematics)
+            keep = [i for i, leaf in enumerate(node.leaves) if leaf.systematic in selected]
+
+            outputs = outputs if transform is None else transform(outputs)
+            outputs = self._per_leaf(node, outputs) if n_samples else outputs.unsqueeze(1)
+            if len(keep) != len(node.leaves):
+                outputs = outputs[torch.tensor(keep, device=outputs.device)]
+
+            n_networks, n_draws = outputs.shape[:2]
+            network_means = outputs.mean(dim=1)
+            mean = network_means.mean(dim=0)
+            within2 = outputs.var(dim=1).mean(dim=0) if n_draws > 1 else torch.zeros_like(mean)
+            between2 = network_means.var(dim=0) if n_networks > 1 else torch.zeros_like(mean)
+            if n_networks > 1:
+                between2 = (between2 - within2 / n_draws).clamp_min(0.0)
+            result[name] = Uncertainty(mean, (within2 + between2).sqrt(), within2.sqrt(), between2.sqrt())
 
         return result[self._outputs[0]] if len(self._outputs) == 1 else result
 
@@ -764,6 +942,9 @@ def load(
     root: Optional[str] = None,
     chunk_size: Optional[int] = None,
     devices: Optional[Union[int, Sequence[Union[str, torch.device]]]] = None,
+    samples: Optional[int] = None,
+    scale: Optional[float] = None,
+    seed: int = 0,
 ) -> PseudoModel:
     """Load a finished run as a single model. See `PseudoModel` for the arguments.
 
@@ -772,6 +953,7 @@ def load(
         >>> model = needle.load("runs/my_run")
         >>> y = model(x)
         >>> model = needle.load("runs/my_run", devices=2)   # spread over two accelerators
+        >>> model = needle.load("runs/my_run", samples=30)  # 30 weight samples per trained network
     """
     return PseudoModel(
         results_path,
@@ -781,10 +963,14 @@ def load(
         root=root,
         chunk_size=chunk_size,
         devices=devices,
+        samples=samples,
+        scale=scale,
+        seed=seed,
     )
 
 
 __all__ = [
     "PseudoModel",
+    "Uncertainty",
     "load",
 ]

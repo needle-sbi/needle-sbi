@@ -71,6 +71,21 @@ class SystematicConfig(SerializableDataclass):
 
 
 @dataclass
+class UncertaintyConfig(SerializableDataclass):
+    """Turns on an uncertainty method for every network of an estimator.
+
+    With a `method` set, each training runs that method's callback, which stores a distribution over
+    the weights of the network in its checkpoint, and `needle.load` evaluates `samples` draws from
+    it per network. See `needle.ml.uncertainty` for the methods.
+    """
+
+    method: Optional[str] = None  # a name in `needle.ml.uncertainty.METHODS`, e.g. "swag"; None turns it off
+    samples: int = 20  # weight samples `needle.load` draws per trained network (0: use the trained weights only)
+    scale: float = 0.5  # multiplies the covariance the samples are drawn with
+    options: dict[str, Any] = field(default_factory=dict)  # passed to the method's training callback
+
+
+@dataclass
 class EnsembleConfig(SerializableDataclass):
     """Also accepts a plain int in the config, e.g. `ensembles: 3`, resolved to `num` by
     `config_utils.resolve_defaults`.
@@ -78,6 +93,7 @@ class EnsembleConfig(SerializableDataclass):
 
     num: int = 1
     aggregation: AggregationSpec = field(default_factory=AggregationSpec)
+    uncertainty: UncertaintyConfig = field(default_factory=UncertaintyConfig)
 
 
 @dataclass

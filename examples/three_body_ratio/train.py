@@ -6,6 +6,10 @@
 `dag_snapshot.json` when all of them have finished. Tasks that already completed are skipped, so an
 interrupted run continues where it stopped.
 
+With ``--uncertainty swag`` every training also fits a SWAG posterior over its weights (see
+`needle.ml.uncertainty`), which `needle.load` samples; train a few more epochs for it, e.g.
+``--epochs 35 --swag-start 15``.
+
 The same run can be started from a shell, with either back end::
 
     b2luigi run MainTask --config-file conf/config.yaml --results-path runs/three_body_ratio --workers 16
@@ -29,6 +33,17 @@ def main() -> None:
     parser.add_argument("--folds", type=int, default=10)
     parser.add_argument("--workers", type=int, default=1, help="Training tasks run at the same time")
     parser.add_argument("--accelerator", default="cpu", help="Lightning accelerator of every training task")
+    parser.add_argument("--epochs", type=int, default=None, help="Epochs per training (default: the trainer config)")
+    parser.add_argument(
+        "--uncertainty",
+        choices=["swag"],
+        default=None,
+        help="Uncertainty method every training runs (default: none, a plain ensemble)",
+    )
+    parser.add_argument("--swag-start", type=int, default=15, help="First epoch SWAG records (counted from 0)")
+    parser.add_argument("--swag-lr", type=float, default=2e-4, help="Learning rate held while SWAG records")
+    parser.add_argument("--swag-rank", type=int, default=20, help="Deviations SWAG keeps for its covariance")
+    parser.add_argument("--samples", type=int, default=20, help="Weight samples needle.load draws per network")
     args = parser.parse_args()
 
     # One thread per training keeps `--workers` concurrent trainings from competing for cores.
@@ -43,6 +58,18 @@ def main() -> None:
         f"estimators.ratio.expands.folds.num={args.folds}",
         f"estimators.ratio.trainer_override.accelerator={args.accelerator}",
     ]
+    if args.epochs is not None:
+        overrides.append(f"estimators.ratio.trainer_override.max_epochs={args.epochs}")
+    if args.uncertainty == "swag":
+        uncertainty = "estimators.ratio.expands.ensembles.uncertainty"
+        overrides += [
+            f"{uncertainty}.method=swag",
+            f"{uncertainty}.samples={args.samples}",
+            f"{uncertainty}.options.start_epoch={args.swag_start}",
+            f"{uncertainty}.options.lr={args.swag_lr}",
+            f"{uncertainty}.options.rank={args.swag_rank}",
+        ]
+
     started = time.perf_counter()
     result = needle.run(
         "MainTask",

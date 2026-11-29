@@ -23,7 +23,7 @@ import torch
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
-from evaluate import AQUA, BLUE, INK, ORANGE, SURFACE, load_events, save  # noqa: E402
+from evaluate import BLUE, OCHRE, RED, WIDTH, load_events, save  # noqa: E402
 
 import needle  # noqa: E402
 
@@ -55,24 +55,23 @@ def time_configuration(model: torch.nn.Module, x: np.ndarray, batch_sizes: List[
 def plot(summary: Dict[str, Any], output: Path) -> None:
     """One panel per method; one line per number of GPUs."""
     batch_sizes = summary["batch_sizes"]
-    figure, axes = plt.subplots(1, len(METHODS), figsize=(4.3 * len(METHODS), 3.9), sharey=True)
+    figure, axes = plt.subplots(1, len(METHODS), figsize=(2 * WIDTH + 0.4, 2.5), sharey=True, constrained_layout=True)
+    styles = ((BLUE, "o", "-"), (RED, "s", (0, (4, 1.2))), (OCHRE, "^", (0, (1, 1))))
     for axis, (method, label) in zip(axes, METHODS.items()):
-        for colour, marker, n_devices in zip((BLUE, ORANGE, AQUA), ("o", "s", "^"), summary["device_counts"]):
+        for (colour, marker, dashes), n_devices in zip(styles, summary["device_counts"]):
             times = summary["time_per_call_ms"][method][str(n_devices)]
             axis.plot(
                 batch_sizes,
                 [times[str(b)] for b in batch_sizes],
                 color=colour,
                 marker=marker,
-                linewidth=2,
-                markersize=6,
-                markeredgecolor=SURFACE,
+                linestyle=dashes,
                 label=f"{n_devices} GPU" + ("s" if n_devices > 1 else ""),
             )
         axis.set_xscale("log")
         axis.set_yscale("log")
         axis.set_xlabel("Batch size (events)")
-        axis.set_title(label, fontsize=12, loc="left", color=INK)
+        axis.set_title(label, loc="left")
     axes[0].set_ylabel("Time per call (ms)")
     axes[0].legend()
     save(figure, output, "execution_devices")
@@ -80,12 +79,16 @@ def plot(summary: Dict[str, Any], output: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--results", type=Path, required=True, help="Results directory of the finished run")
-    parser.add_argument("--test", type=Path, required=True, help="three_body_ratio_test.parquet")
+    parser.add_argument("--results", type=Path, help="Results directory of the finished run")
+    parser.add_argument("--test", type=Path, help="three_body_ratio_test.parquet")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[256, 1024, 4096, 16384, 65536, 131072])
+    parser.add_argument("--replot", action="store_true", help="Redraw the figure from an existing timing_devices.json")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.replot:
+        plot(json.loads((args.output / "timing_devices.json").read_text()), args.output)
+        return
 
     n_available = torch.cuda.device_count()
     if n_available == 0:
@@ -121,9 +124,12 @@ def main() -> None:
             del model
             torch.cuda.empty_cache()
     summary["largest_output_difference"] = largest_difference
+    write(summary, args.output)
 
-    (args.output / "timing_devices.json").write_text(json.dumps(summary, indent=2))
-    plot(summary, args.output)
+
+def write(summary: Dict[str, Any], output: Path) -> None:
+    (output / "timing_devices.json").write_text(json.dumps(summary, indent=2))
+    plot(summary, output)
     print(json.dumps({k: v for k, v in summary.items() if k != "plan"}, indent=2))
 
 
