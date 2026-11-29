@@ -22,6 +22,8 @@ def main() -> None:
     parser.add_argument("--workers", type=int, required=True)
     parser.add_argument("--val-loss", type=float, nargs=3, metavar=("MEAN", "STD", "OPTIMAL"), required=True)
     parser.add_argument("--plan", type=Path, default=None, help="Where to write the execution plan listing")
+    parser.add_argument("--swag", type=Path, default=None, help="evaluation.json of the run trained with SWAG")
+    parser.add_argument("--swag-train-minutes", type=float, default=None)
     args = parser.parse_args()
 
     with open(args.evaluation) as f:
@@ -50,6 +52,52 @@ def main() -> None:
     curve = e["accuracy_vs_networks"]
     macro("RmseOneMedian", f"{curve['rmse']['median'][0]:.3f}")
     macro("RmseAllMedian", f"{curve['rmse']['median'][-1]:.3f}")
+
+    def at(values: list, size: int) -> float:
+        return values[curve["n_networks"].index(size)]
+
+    # --- the uncertainty of the ensemble: the spread between its networks ---
+    u = e["uncertainty"]
+    macro("SigmaEnsemble", f"{u['mean_sigma']['between']:.3f}")
+    macro("RmseMeanLogR", f"{u['rmse_of_mean_log_r']:.3f}")
+    macro("PullEnsemble", f"{u['pull']['between']['width_central_68']:.2f}")
+    macro("CoverEnsemble", f"{100 * u['pull']['between']['within_1_sigma']:.0f}")
+    macro("CoverEnsembleTwo", f"{100 * u['pull']['between']['within_2_sigma']:.0f}")
+    for size, name in ((2, "Two"), (10, "Ten"), (100, "Hundred")):
+        macro(f"Sigma{name}Low", f"{at(curve['sigma']['p16'], size):.3f}")
+        macro(f"Sigma{name}High", f"{at(curve['sigma']['p84'], size):.3f}")
+        macro(f"Precision{name}", f"{100 * at(curve['sigma_precision']['median'], size):.0f}")
+        macro(f"Pull{name}", f"{at(curve['pull_width']['median'], size):.2f}")
+    macro("RmseTenMedian", f"{at(curve['rmse']['median'], 10):.3f}")
+
+    # --- the run trained with SWAG ---
+    if args.swag is not None:
+        with open(args.swag) as f:
+            w = json.load(f)
+        wu = w["uncertainty"]
+        macro("SwagNetworks", w["n_networks"])
+        macro("SwagSamples", w["n_weight_samples"])
+        macro("SwagMembers", w["n_networks"] * w["n_weight_samples"])
+        macro("SwagTrainMinutes", f"{args.swag_train_minutes:.0f}")
+        for key, name in (("weight_samples", "Samples"), ("trained_weights", "Trained"), ("posterior_mean", "Mean")):
+            macro(f"SwagRmse{name}", f"{w['rmse_log_r_variants'][key]:.3f}")
+        macro("SwagRmseSingle", f"{w['rmse_log_r']['single']:.3f}")
+        macro("SwagChi", f"{w['dalitz_chi2_per_bin']['pseudo']:.2f}")
+        for key, name in (("std", "Total"), ("within", "Within"), ("between", "Between")):
+            macro(f"SwagSigma{name}", f"{wu['mean_sigma'][key]:.3f}")
+        for key, name in (("between", "Between"), ("total", "Total")):
+            macro(f"SwagPull{name}", f"{wu['pull'][key]['width_central_68']:.2f}")
+            macro(f"SwagCover{name}", f"{100 * wu['pull'][key]['within_1_sigma']:.0f}")
+            macro(f"SwagCoverTwo{name}", f"{100 * wu['pull'][key]['within_2_sigma']:.0f}")
+        rows = [
+            f"{float(scale):g} & {v['mean_sigma']:.3f} & {v['width_central_68']:.2f} & "
+            f"{100 * v['within_1_sigma']:.0f}\\,\\% & {100 * v['within_2_sigma']:.0f}\\,\\% & "
+            f"{v['rmse_of_mean_log_r']:.3f} \\\\"
+            for scale, v in w["scale_scan"].items()
+        ]
+        macro("SwagScaleRows", "\n".join(rows))
+        swag_plan = re.sub(r"PseudoModel\(\S*/", "PseudoModel(.../", w["plan"])
+        (args.plan or args.evaluation.with_name("plan.txt")).with_name("plan_swag.txt").write_text(swag_plan + "\n")
 
     names = {"sequential": "Serial", "vectorized": "Vectorised", "auto": "Auto"}
     batch_sizes = sorted(int(b) for b in next(iter(e["time_per_call_ms"].values())))

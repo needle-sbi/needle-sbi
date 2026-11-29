@@ -1,3 +1,3 @@
 PseudoModel(.../three_body_ratio) on cuda:0, execution='auto'
-  group 0: 1000 x RatioClassifier (13,377 parameters each) via auto (batch 16384-32767: vmap, chunks of 499)
+  group 0: 1000 x RatioClassifier (13,377 parameters each) via auto (batch 4096-8191: vmap; batch 16384-32767: vmap, chunks of 499)
   estimator 'ratio': 1000 models [systematics x ensembles x folds = 1x100x10] in group(s) [0]; folds: mean, ensembles: mean, systematics: mean

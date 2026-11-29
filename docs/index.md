@@ -119,6 +119,7 @@ concepts/lightning_and_hydra_integration
 concepts/hydra_config
 concepts/downstream_tasks
 concepts/pseudo_model
+concepts/uncertainty
 concepts/dask_awkward
 ```
 

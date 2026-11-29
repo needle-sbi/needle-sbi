@@ -5,3 +5,4 @@ Pseudo-Model
    :members:
    :undoc-members:
    :show-inheritance:
+   :exclude-members: mean, std, within, between

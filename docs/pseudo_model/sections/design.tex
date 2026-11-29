@@ -436,9 +436,9 @@ Both paths are tested to give the same result.
 
 \paragraph{Uncertainty.}
 With \code{return\_std=True} the pseudo-model also returns the spread of the \emph{outermost}
-aggregation. Spreads of the inner levels are not propagated. When only one systematic variation
-exists, the returned spread is therefore zero; the spread between ensemble members is available
-from \code{model.members(x)} (see \cref{sec:walkthrough}).
+aggregation. Spreads of the inner levels are not propagated by this argument. The uncertainty of
+the output from the spread of all networks, and from weight samples of each network, is the
+subject of \cref{sec:uncertainty} and is returned by \code{model.uncertainty(x)}.
 
 \paragraph{Several estimators.}
 If the pseudo-model returns more than one estimator, the result is a dictionary keyed by estimator

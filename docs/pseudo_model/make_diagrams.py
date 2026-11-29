@@ -23,6 +23,7 @@ FIGURES = {
     "task_hierarchy": ("design.tex", 2),
     "execution_methods": ("design.tex", 3),
     "three_body_dag": ("walkthrough.tex", 0),
+    "weight_samples": ("uncertainty.tex", 0),
 }
 
 TEMPLATE = r"""\documentclass[border=4pt]{standalone}

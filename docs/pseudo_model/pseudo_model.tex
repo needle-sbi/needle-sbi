@@ -19,12 +19,12 @@
 \usepackage[hidelinks]{hyperref}
 \usepackage[nameinlink,noabbrev]{cleveref}
 
-% Colours: one validated categorical palette, used with the same meaning throughout.
-\definecolor{nblue}{HTML}{2A78D6}
-\definecolor{norange}{HTML}{EB6834}
-\definecolor{naqua}{HTML}{1BAF7A}
-\definecolor{nyellow}{HTML}{EDA100}
-\definecolor{nviolet}{HTML}{6250D6}
+% Colours: one muted palette, shared with the figures and used with the same meaning throughout.
+\definecolor{nblue}{HTML}{3A6EA5}
+\definecolor{norange}{HTML}{B5523F}
+\definecolor{naqua}{HTML}{44AA99}
+\definecolor{nyellow}{HTML}{C29A2E}
+\definecolor{nviolet}{HTML}{5E4B8B}
 \definecolor{ink}{HTML}{0B0B0B}
 \definecolor{muted}{HTML}{52514E}
 \definecolor{rule}{HTML}{CFCEC8}
@@ -60,7 +60,7 @@
 \setlength{\parindent}{0pt}
 
 \title{\textbf{The NEEDLE pseudo-model}\\[4pt]
-\large Design, object reference and a worked likelihood-ratio example}
+\large Design, uncertainty, object reference and a worked likelihood-ratio example}
 \author{NEEDLE developers}
 \date{Branch \code{feature\_v7\_pseudo\_model\_dag\_compile\_sjiggins} \textperiodcentered\ November 2026}
 
@@ -77,13 +77,17 @@ aggregated answer of every network. This document explains the design principles
 pseudo-model, the structure of the public \needle{} API and of the pseudo-model module, and
 documents every public object. It then walks through a complete example on simulated three-body
 decays, in which 1000 classifiers are trained and combined into a neural likelihood-ratio
-estimator, and it reports what was measured and what remains open.
+estimator. The purpose of training many networks is the uncertainty of the result: the document
+describes how the spread of the networks, widened by SWAG weight posteriors, becomes an
+uncertainty of the pseudo-model output, and tests it against the exact ratio. It reports what was
+measured and what remains open.
 \end{abstract}
 
 \tableofcontents
 \clearpage
 
 \input{sections/design}
+\input{sections/uncertainty}
 \input{sections/reference}
 \input{sections/walkthrough}
 \input{sections/performance}

@@ -8,14 +8,15 @@ and are described only where they explain the behaviour of a public one.
 \subsection{\code{needle.api.pseudo\_model}}
 
 \begin{apiobject}{function}{load(results\_path, estimator=None, device=None, execution="auto",\\
-\hspace*{2.6em}root=None, chunk\_size=None, devices=None) -> PseudoModel}
+\hspace*{2.6em}root=None, chunk\_size=None, devices=None, samples=None, scale=None,\\
+\hspace*{2.6em}seed=0) -> PseudoModel}
 Load a finished run as a single model. This is the recommended entry point; it forwards its
 arguments to \code{PseudoModel}.
 \end{apiobject}
 
 \begin{apiobject}{class \textperiodcentered\ subclass of \code{torch.nn.Module}}{PseudoModel(results\_path, estimators=None, device=None, execution="auto",\\
 \hspace*{6.2em}root=None, chunk\_size=None, snapshot\_file="dag\_snapshot.json",\\
-\hspace*{6.2em}devices=None)}
+\hspace*{6.2em}devices=None, samples=None, scale=None, seed=0)}
 Every trained network of a run behind a single call.
 \begin{apiargs}
 \item[results\_path] Results directory of a finished \code{MainTask} run.
@@ -31,6 +32,12 @@ Every trained network of a run behind a single call.
   if the free device memory requires.
 \item[devices] Spread every group over several devices: a number of accelerators, counted from
   \code{device}, or an explicit list whose first entry receives the inputs and returns the outputs.
+\item[samples] Weight samples drawn per trained network, for a run trained with an uncertainty
+  method (\cref{sec:uncertainty}). Default: the number in the configuration. 0 evaluates the trained
+  weights only.
+\item[scale] Multiplies the covariance the weight samples are drawn with. Default: the value in
+  the configuration.
+\item[seed] Seed of the weight samples. The same seed gives the same model.
 \end{apiargs}
 \end{apiobject}
 
@@ -49,7 +56,18 @@ The call runs without gradients.
 \begin{apiobject}{method}{members(*args, systematics=None, **kwargs)}
 The un-aggregated outputs of every leaf network: a tensor of shape $[S, E, F, B, \dots]$ for a
 rectangular estimator and $[\text{leaf}, B, \dots]$, in \code{EstimatorNode.leaves} order,
-otherwise. Use it to inspect the spread between ensemble members or folds.
+otherwise. Use it to inspect the spread between ensemble members or folds. With weight samples a
+sample axis follows the fold axis: $[S, E, F, M, B, \dots]$.
+\end{apiobject}
+
+\begin{apiobject}{method}{uncertainty(*args, transform=None, systematics=None, **kwargs) -> Uncertainty}
+The output of the run with its uncertainty from the spread of the networks,
+\cref{eq:totalvariance}. Returns the named tuple \code{Uncertainty(mean, std, within, between)},
+each of the shape of one network's output: the average over all networks and weight samples, the
+total uncertainty, the spread of the weight samples around their network, and the spread between
+the trained networks. \code{transform} is applied to the output of every network before any
+statistics are taken, for example \code{needle.log\_density\_ratio}. For a run without weight
+samples \code{within} is zero. Several estimators give a dictionary of such tuples.
 \end{apiobject}
 
 \begin{apiobject}{method}{density\_ratio(*args, prior\_ratio=1.0, eps=1e-7, **kwargs)}
@@ -89,6 +107,49 @@ mode and their parameters do not require gradients.
 the serial and the vectorised method and the calibration between them. \code{\_ShardedGroup} holds
 one \code{\_Group} per device and implements the parallel method. \code{\_fingerprint(model)}
 returns the tuple two networks must share to be grouped.
+
+\subsection{\code{needle.ml.uncertainty}}
+
+\begin{apiobject}{abstract class}{WeightPosterior}
+A distribution over the parameters of one network, addressed by name as in
+\code{named\_parameters}. A method implements \code{mean()}, \code{sample(generator=None,
+scale=1.0)}, both returning \code{\{name: tensor\}}, \code{state\_dict()} with
+\code{from\_state\_dict(state)}, and \code{subset(prefix)}, which maps the names of a
+\code{LightningModule} onto the network it wraps.
+\end{apiobject}
+
+\begin{apiobject}{abstract class \textperiodcentered\ subclass of \code{lightning.Callback}}{UncertaintyCallback}
+A training callback that builds a \code{WeightPosterior}, exposed as its \code{posterior} property,
+and stores it in every checkpoint under the key \code{"uncertainty"} as
+\code{\{"method": name, "state": state\_dict\}}.
+\end{apiobject}
+
+\begin{apiobject}{class \textperiodcentered\ subclass of \code{WeightPosterior}}{SWAGPosterior(rank=20)}
+The SWAG statistics of one network (\cref{sec:uncertainty}). \code{update(module)} records the
+current trainable parameters of a module, or a \code{\{name: tensor\}} mapping, as one more
+snapshot. \code{variance()} returns the variance per weight. \code{sample(generator=None,
+scale=0.5)} draws one set of weights; with fewer than two snapshots it returns the mean.
+\code{n\_snapshots} counts the recorded snapshots.
+\end{apiobject}
+
+\begin{apiobject}{class \textperiodcentered\ subclass of \code{UncertaintyCallback}}{SWAG(start\_epoch=0.75, rank=20, lr=None)}
+Records a snapshot at the end of every epoch from \code{start\_epoch} on and, if \code{lr} is
+given, holds the learning rate of every optimiser at that value from then on.
+\end{apiobject}
+
+\begin{apiobject}{functions}{build\_callback(uncertainty) \qquad posterior\_from\_checkpoint(checkpoint) \qquad register(name, callback, posterior)}
+\code{build\_callback} returns the training callback for an \code{UncertaintyConfig}, or
+\code{None} if no method is set; the training task calls it. \code{posterior\_from\_checkpoint}
+returns the posterior stored in a loaded Lightning checkpoint, or \code{None}.
+\code{register} adds a method to the dictionary \code{METHODS}, after which its name is valid for
+\code{uncertainty.method} in the configuration.
+\end{apiobject}
+
+\begin{apiobject}{dataclass \textperiodcentered\ \code{needle.utils.config\_schema}}{UncertaintyConfig(method=None, samples=20, scale=0.5, options=\{\})}
+The \code{uncertainty} entry of \code{expands.ensembles}. \code{method} names a registered method
+or is \code{None}; \code{options} are passed to its training callback; \code{samples} and
+\code{scale} are the defaults \code{needle.load} uses.
+\end{apiobject}
 
 \subsection{\code{needle.api.graph}}
 

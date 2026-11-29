@@ -94,6 +94,7 @@ model = needle.load("runs/my_run")
 y = model(x)                              # aggregated output
 y, std = model(x, return_std=True)        # with the spread of the outermost aggregation
 per_network = model.members(x)            # [systematics, ensembles, folds, batch, ...]
+mean, std, within, between = model.uncertainty(x)   # from the spread of the networks
 print(model.plan)                         # what was loaded and how it is evaluated
 ```
 
@@ -103,6 +104,7 @@ print(model.plan)                         # what was loaded and how it is evalua
 | `model(x, return_std=True)` | The output and the spread of the outermost aggregation level. |
 | `model(x, systematics=[...])` | The output using only the named systematic variations. |
 | `model.members(x)` | The output of every network separately, before any aggregation. |
+| `model.uncertainty(x)` | The output with its uncertainty from the spread of the networks and of their weight samples. See [Uncertainty Quantification](uncertainty.md). |
 | `model.density_ratio(x)` | $r(x) = s(x) / (1 - s(x))$ for a run that trained a classifier. See [the example](../examples/three_body_ratio/index.md). |
 | `model["name"]` | A view returning one estimator. It shares the weights of `model`. |
 | `model.plan` | A text description of the groups, their execution method and the aggregation of each estimator. |
@@ -117,6 +119,7 @@ The options of {py:func}`needle.load <needle.api.pseudo_model.load>`:
 | `devices` | A number of GPUs, or a list of devices, to spread the networks over. |
 | `chunk_size` | Upper limit on the number of networks vectorised in one call. |
 | `root` | An aggregation that combines several output estimators into one tensor. |
+| `samples`, `scale`, `seed` | Weight samples per network for a run trained with an uncertainty method, the scale of their covariance, and their seed. See [Uncertainty Quantification](uncertainty.md). |
 
 The full signatures are in the [API reference](../api/needle_api/pseudo_model.rst).
 
@@ -265,9 +268,9 @@ on hand-built runs and on a run trained by the orchestrator.
 - **Upstream estimators are not shared.** An estimator that requires another one is rebuilt with
   the upstream checkpoints, as in training. Upstream networks are not grouped or vectorised with
   the rest.
-- **Only the outermost spread is returned.** `return_std=True` does not propagate the spread of
-  inner levels; for a run with a single systematic variation it is zero. Use `model.members(x)` to
-  compute other uncertainty measures.
+- **`return_std` returns only the outermost spread.** It does not propagate the spread of inner
+  levels; for a run with a single systematic variation it is zero. Use `model.uncertainty(x)`,
+  described in [Uncertainty Quantification](uncertainty.md).
 - **The number of devices is your choice.** The automatic mode chooses between serial and
   vectorised execution, but not how many devices to use. With `devices=N` small workloads become
   slower.

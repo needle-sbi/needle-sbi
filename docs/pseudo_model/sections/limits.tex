@@ -25,12 +25,19 @@ A run directory that was moved is still loadable & Unit test; the trial run of t
 was trained on the NAF and loaded on a laptop \\
 A run trained by the orchestrator end to end & Slow test with the b2luigi back end; the
 walk-through with \NNetworks{} networks \\
+SWAG moments, samples and their covariance; the callback and its learning-rate hold & Unit tests
+against snapshots with known statistics and a short Lightning training \\
+Weight samples: layout, reproducibility per seed, agreement of the execution methods, the
+within and between decomposition & Unit tests on synthetic runs; \code{model.uncertainty} agrees
+with an independent computation to $10^{-7}$ in the walk-through \\
+Runs written before the uncertainty setting existed still load & Unit test; the
+\NNetworks{}-network run \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-The test suite has 248 tests in the default selection, of which 41 cover the graph reader, the
-pseudo-model and the ratio classifier.
+The test suite has 271 tests in the default selection, of which 64 cover the graph reader, the
+pseudo-model, the ratio classifier and the uncertainty module.
 
 \subsection{Known limitations}
 
@@ -48,9 +55,27 @@ pseudo-model and the ratio classifier.
   but what the model does with them is its own code. Upstream networks are not grouped or
   vectorised with the rest.
 
-\item[Only the outermost spread is returned.]
-  \code{return\_std=True} does not propagate the spread of inner levels. For a run with a single
-  systematic variation it returns zero. Use \code{members} to compute other uncertainty measures.
+\item[The uncertainty is a lower bound.]
+  \code{model.uncertainty} reports the spread of the networks of a run. An error that all of them
+  share, from the architecture, the training length or the training sample, is invisible to it. In
+  the worked example it covers the error only partly (\cref{sec:walkuncertainty}).
+
+\item[The width of the SWAG posterior is a choice.]
+  It follows the learning rate held during recording and the scale it is sampled with. Neither is
+  determined by the method, and \needle{} does not calibrate them.
+
+\item[SWAG and batch normalisation.]
+  A network with batch normalisation needs its running statistics recomputed for every sampled set
+  of weights. This is not done; the pseudo-model warns when it samples such a network.
+
+\item[SWAG was run with Adam.]
+  The method was formulated for stochastic gradient descent with momentum. The worked example
+  trains with Adam, whose per-weight step sizes change what the path of the optimiser means. The
+  results are reported as measured.
+
+\item[\code{return\_std} returns only the outermost spread.]
+  It does not propagate the spread of inner levels, and for a run with a single systematic
+  variation it returns zero. Use \code{uncertainty} instead.
 
 \item[The number of devices is fixed by the caller.]
   The automatic mode chooses between serial and vectorised execution per batch size, but not how
@@ -73,8 +98,8 @@ pseudo-model and the ratio classifier.
 
 \subsection{Findings in the orchestrator made while building the example}
 
-Six issues outside the pseudo-model surfaced during this work. The first two were fixed, because
-they invalidate results; the others are recorded here.
+Six issues outside the pseudo-model surfaced during this work. Three were fixed, two because they
+invalidate results and one because SWAG depends on it; the others are recorded here.
 
 \begin{description}[leftmargin=1.5em, style=nextline]
 \item[Ensemble members were identical networks (fixed).]
@@ -112,10 +137,12 @@ they invalidate results; the others are recorded here.
   duration of a run. In the 1000-network run MLflow's requirement inference also failed
   with a warning for a handful of tasks; the checkpoints were unaffected.
 
-\item[The event order is the same in every epoch.]
-  The padded datasets create their shuffling generator from a fixed seed at the start of every
-  pass, so each epoch, and each training, sees the events in the same order. This weakens the
-  shuffling but does not make networks identical once their initialisation differs.
+\item[The event order was the same in every epoch (fixed).]
+  The padded datasets created their shuffling generator from a fixed seed at the start of every
+  pass, so each epoch saw the events in the same order. SWAG relies on the noise of the optimiser,
+  so this was repaired with it: the generator is now seeded with the fixed seed and the number of
+  the pass. The order still does not differ between the trainings of a run. The
+  \NNetworks{}-network run of the walk-through was trained before this change.
 
 \item[The checkpoint is the last state, not the best.]
   \code{TrainingTask} saves the model as it is after the final epoch. A \code{ModelCheckpoint}
