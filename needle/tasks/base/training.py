@@ -258,7 +258,7 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
         # The uncertainty method of the estimator, if one is turned on, observes this training and
         # stores its weight posterior in the checkpoint. It goes first so that a `ModelCheckpoint`
         # saving at the end of an epoch already sees that epoch's update.
-        uncertainty_callback = build_callback(self.estimator_config.expands.ensembles.uncertainty)
+        uncertainty_callback = build_callback(self.estimator_config.expands.ensembles.get("uncertainty"))
         if uncertainty_callback is not None:
             trainer.callbacks.insert(0, uncertainty_callback)  # type: ignore[attr-defined]
 

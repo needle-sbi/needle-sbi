@@ -480,3 +480,14 @@ class TestWeightSamples:
             PseudoModel(run_dir[0], estimators="model_A", device="cpu", samples=3)
         with pytest.raises(ValueError, match="must not be negative"):
             PseudoModel(run_dir[0], estimators="model_A", device="cpu", samples=-1)
+
+    def test_run_written_before_the_setting_existed_loads(self, run_dir: Tuple[Path, MainConfig]) -> None:
+        path, config = run_dir
+        saved = omegaconf.OmegaConf.load(path / "config.yaml")
+        for estimator in saved.estimators.values():
+            del estimator.expands.ensembles["uncertainty"]
+        omegaconf.OmegaConf.save(saved, path / "config.yaml")
+
+        model = PseudoModel(path, estimators="model_A", device="cpu")
+        assert read_dag(path).estimators["model_A"].uncertainty.method is None
+        assert model.members(torch.randn(4, 3, _n_features(config))).shape[:3] == (1, 2, 2)

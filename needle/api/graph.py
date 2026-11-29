@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qsl, urlencode
 
 from needle.api.config import load_config
-from needle.utils.config_schema import AggregationSpec, EstimatorConfig, MainConfig
+from needle.utils.config_schema import AggregationSpec, EstimatorConfig, MainConfig, UncertaintyConfig
 
 
 @dataclass(frozen=True)
@@ -74,6 +74,14 @@ class EstimatorNode:
     @property
     def systematic_aggregation(self) -> AggregationSpec:
         return self.config.systematic_aggregation
+
+    @property
+    def uncertainty(self) -> UncertaintyConfig:
+        """The uncertainty method the estimator was trained with. Runs written before the setting
+        existed have no such entry in their config and get the default: no method.
+        """
+        configured = self.config.expands.ensembles.get("uncertainty")
+        return UncertaintyConfig(**configured) if configured is not None else UncertaintyConfig()
 
 
 @dataclass

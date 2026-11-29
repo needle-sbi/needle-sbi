@@ -579,7 +579,7 @@ class PseudoModel(nn.Module):
             input_models = self.dag.input_models(name)
             self._scores[name] = []
 
-            uncertainty = node.config.expands.ensembles.uncertainty
+            uncertainty = node.uncertainty
             n_samples = samples if samples is not None else (uncertainty.samples if uncertainty.method else 0)
             sample_scale = scale if scale is not None else uncertainty.scale
             self._n_samples[name] = n_samples
@@ -667,7 +667,7 @@ class PseudoModel(nn.Module):
             used = sorted({g for g, _ in self._slots[name]})
             layout = "x".join(map(str, node.shape)) if node.shape else "ragged"
             n_samples = self._n_samples[name]
-            sampled = f" x {n_samples} weight samples ({node.config.expands.ensembles.uncertainty.method})"
+            sampled = f" x {n_samples} weight samples ({node.uncertainty.method})"
             lines.append(
                 f"  estimator {name!r}: {len(node.leaves)} models [systematics x ensembles x folds = {layout}]"
                 f"{sampled if n_samples else ''} "
