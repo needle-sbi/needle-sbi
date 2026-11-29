@@ -352,7 +352,7 @@ def plot_dalitz(events: Dict[str, np.ndarray], weights: Dict[str, np.ndarray], o
         (r"$p(x\,|\,y=1)$", hist(is1, np.ones(is1.sum()))),
         (r"$\hat r(x)\,p(x\,|\,y=0)$", hist(~is1, weights["pseudo"])),
     ]
-    maximum = max(panel.max() for _, panel in panels)
+    maximum = max(float(np.percentile(panel[panel > 0], 99.5)) for _, panel in panels)  # single bins must not set it
     figure, axes = plt.subplots(1, 4, figsize=(2 * WIDTH + 0.4, 1.95), constrained_layout=True)
 
     for axis, (title, content) in zip(axes, panels):
@@ -402,7 +402,7 @@ def plot_networks(curve: Dict[str, Any], output: Path) -> None:
     panels = [
         ("rmse", r"RMSE of $\log \hat r$", "(a) accuracy of the mean"),
         ("sigma", r"mean $\hat\sigma(\log \hat r)$", "(b) estimated uncertainty"),
-        ("sigma_precision", r"relative precision of $\hat\sigma$", "(c) how well it is known"),
+        ("sigma_precision", r"relative precision of $\hat\sigma(x)$", "(c) how well it is known"),
     ]
     figure, axes = plt.subplots(1, 3, figsize=(2 * WIDTH + 0.4, 2.3), constrained_layout=True)
     for axis, (key, label, title) in zip(axes, panels):
@@ -566,11 +566,15 @@ def networks_curve(
 ) -> Dict[str, Any]:
     """Accuracy of the mean and stability of the uncertainty for random subsets of the networks."""
     truth, is0, target = events["log_r_true"], events["label"] == 0, events["label"] == 1
-    sizes = [n for n in (1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000) if n <= members.n_networks]
+    sizes = sorted({n for n in (1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000) if n < members.n_networks})
+    sizes.append(members.n_networks)
     collected: Dict[str, List[List[float]]] = {"rmse": [], "chi2": [], "sigma": [], "pull_width": []}
+    probe = slice(0, 20_000)  # events on which the uncertainty of single events is followed
+    per_event: List[np.ndarray] = []
 
     for size in sizes:
         rows: Dict[str, List[float]] = {key: [] for key in collected}
+        sigmas: List[np.ndarray] = []
         for _ in range(1 if size == members.n_networks else n_subsets):
             chosen = np.sort(rng.choice(members.n_networks, size=size, replace=False))
             estimate = log_ratio(members.score[chosen].mean(axis=0))
@@ -579,25 +583,29 @@ def networks_curve(
             if size > 1 or members.n_samples > 1:
                 result = spread(members.log_r[chosen], members.log_r_var[chosen], members.n_samples)
                 rows["sigma"].append(float(result["std"].mean()))
+                sigmas.append(result["std"][probe])
                 rows["pull_width"].append(pull_summary((result["mean"] - truth) / result["std"])["width_central_68"])
             else:  # one network without weight samples has no spread
                 rows["sigma"].append(float("nan"))
                 rows["pull_width"].append(float("nan"))
         for key in collected:
             collected[key].append(rows[key])
+        per_event.append(np.stack(sigmas) if sigmas else np.full((1, probe.stop), np.nan))
 
     curve: Dict[str, Any] = {"n_networks": sizes, "chi2_true": chi2_true}
     for key, values in collected.items():
         curve[key] = {
             name: [float(np.percentile(v, q)) for v in values] for name, q in (("p16", 16), ("median", 50), ("p84", 84))
         }
-    # How well a subset of N networks determines the uncertainty: the scatter of its estimate between
-    # subsets, relative to the estimate from all networks. Undefined for the full set (one subset).
-    reference = float(np.median(collected["sigma"][-1]))
-    # Subsets of more than half of the networks overlap too much to scatter independently.
+    # How well N networks determine the uncertainty of one event: the scatter of its estimate
+    # between subsets, relative to the estimate from all networks; the median over events is
+    # quoted. Subsets of more than half of the networks overlap too much to scatter independently.
+    reference = np.clip(per_event[-1][0], 1e-12, None)
     precision = [
-        float(np.std(v) / reference) if len(v) > 1 and 2 * size <= members.n_networks else float("nan")
-        for size, v in zip(sizes, collected["sigma"])
+        float(np.median(values.std(axis=0, ddof=1) / reference))
+        if len(values) > 1 and 2 * size <= members.n_networks
+        else float("nan")
+        for size, values in zip(sizes, per_event)
     ]
     curve["sigma_precision"] = {"p16": precision, "median": precision, "p84": precision}
     return curve
