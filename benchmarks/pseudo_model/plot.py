@@ -33,6 +33,27 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 LIGHT = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
 DARK = ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767"]
 MARKERS = ["o", "s", "^", "D", "v", "h", "X", "*"]  # a second encoding next to colour
+# The static figures use a muted palette and a dash pattern per strategy, for print.
+PRINT = ["#3a6ea5", "#b5523f", "#c29a2e", "#44aa99", "#882255", "#332288", "#999933", "#6b6b6b"]
+DASHES = ["-", (0, (4, 1.2)), (0, (1, 1)), (0, (4, 1, 1, 1)), "-", (0, (4, 1.2)), (0, (1, 1)), (0, (4, 1, 1, 1))]
+PRINT_STYLE = {
+    "font.family": "serif",
+    "font.serif": ["STIXGeneral", "DejaVu Serif"],
+    "mathtext.fontset": "stix",
+    "font.size": 9,
+    "axes.linewidth": 0.6,
+    "axes.edgecolor": "#1a1a1a",
+    "lines.linewidth": 1.0,
+    "xtick.direction": "in",
+    "ytick.direction": "in",
+    "xtick.top": True,
+    "ytick.right": True,
+    "xtick.major.width": 0.6,
+    "ytick.major.width": 0.6,
+    "xtick.minor.width": 0.4,
+    "ytick.minor.width": 0.4,
+    "pdf.fonttype": 42,
+}
 SURFACE, INK, MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"
 
 Row = Dict[str, Any]
@@ -123,58 +144,49 @@ def draw_grid(
     if not columns or not row_values:
         return None
 
+    plt.rcParams.update(PRINT_STYLE)
     figure, axes = plt.subplots(
         len(row_values),
         len(columns),
-        figsize=(4.2 * len(columns), 2.9 * len(row_values) + 1.1),
+        figsize=(2.5 * len(columns), 1.9 * len(row_values) + 0.7),
         squeeze=False,
         sharex=True,
-        facecolor=SURFACE,
+        facecolor="white",
     )
     handles: Dict[str, Any] = {}
 
     for i, row_value in enumerate(row_values):
         for j, column_value in enumerate(columns):
             axis = axes[i][j]
-            axis.set_facecolor(SURFACE)
             for slot, strategy in enumerate(spec["strategies"]):
                 curve = _curve(in_series, strategy["key"], x, {column: column_value, row_key: row_value})
                 if len(curve) < 2:
                     continue
                 (line,) = axis.plot(
                     *zip(*curve),
-                    color=LIGHT[slot],
-                    linewidth=2,
+                    color=PRINT[slot],
+                    linestyle=DASHES[slot],
                     marker=MARKERS[slot],
-                    markersize=7,
-                    markeredgecolor=SURFACE,
-                    markeredgewidth=1.5,
-                    solid_capstyle="round",
+                    markersize=3,
+                    markeredgewidth=0,
                 )
                 handles[strategy["label"]] = line
             axis.set_xscale("log")
             axis.set_yscale("log")
-            axis.grid(True, which="major", color=GRID, linewidth=0.8)
-            axis.grid(False, which="minor")
-            axis.tick_params(colors=MUTED, labelsize=9, length=0, which="both")
+            axis.tick_params(labelsize=8, which="both")
             for scale_axis, formatter in ((axis.xaxis, _human), (axis.yaxis, lambda value: f"{value:g}")):
-                scale_axis.set_major_locator(LogLocator(base=10, subs=(1.0, 2.0, 5.0), numticks=12))
+                scale_axis.set_major_locator(LogLocator(base=10, numticks=12))
                 scale_axis.set_major_formatter(FuncFormatter(lambda value, _, formatter=formatter: formatter(value)))
                 scale_axis.set_minor_formatter(NullFormatter())
-            for side in ("top", "right"):
-                axis.spines[side].set_visible(False)
-            for side in ("left", "bottom"):
-                axis.spines[side].set_color(GRID)
             axis.set_title(
                 f"{short[column].format(_human(column_value))}, {short[row_key].format(_human(row_value))}",
-                fontsize=9.5,
-                color=MUTED,
+                fontsize=8,
                 loc="left",
             )
             if i == len(row_values) - 1:
-                axis.set_xlabel(labels[x], fontsize=10, color=INK)
+                axis.set_xlabel(labels[x])
             if j == 0:
-                axis.set_ylabel("Time per call (ms)", fontsize=10, color=INK)
+                axis.set_ylabel("Time per call (ms)")
 
     if not handles:
         plt.close(figure)
@@ -183,29 +195,21 @@ def draw_grid(
     n_columns = min(len(handles), max(2, len(columns)))
     legend_rows = -(-len(handles) // n_columns)
     height = figure.get_figheight()
-    header = (0.75 + 0.28 * legend_rows) / height  # title, subtitle and legend, as a fraction of the figure
-    figure.text(0.01, 1 - 0.3 / height, spec["name"], fontsize=13, color=INK, fontweight="bold", va="center")
-    figure.text(
-        0.01,
-        1 - 0.58 / height,
-        f"Inference time against {labels[x].lower()}, {series} network series. Both axes are logarithmic.",
-        fontsize=10,
-        color=MUTED,
-        va="center",
-    )
+    header = (0.12 + 0.2 * legend_rows) / height  # the legend, as a fraction of the figure
     figure.legend(
         handles.values(),
         handles.keys(),
-        loc="upper left",
-        bbox_to_anchor=(0.0, 1 - 0.72 / height),
+        loc="upper center",
+        bbox_to_anchor=(0.5, 1.0),
         ncol=n_columns,
         frameon=False,
-        fontsize=10,
-        labelcolor=INK,
+        fontsize=8,
+        handlelength=2.4,
     )
-    figure.tight_layout(rect=(0, 0, 1, 1 - header))
+    figure.tight_layout(rect=(0, 0, 1, 1 - header), h_pad=0.6, w_pad=0.6)
     path = output / f"{_slug(spec['name'])}_{series}_vs_{'networks' if x == 'n_networks' else x}.png"
-    figure.savefig(path, dpi=140, facecolor=SURFACE)
+    figure.savefig(path, dpi=300, facecolor="white")
+    figure.savefig(path.with_suffix(".pdf"), facecolor="white")
     plt.close(figure)
     return path
 

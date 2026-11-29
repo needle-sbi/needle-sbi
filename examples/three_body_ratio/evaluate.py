@@ -478,7 +478,7 @@ def plot_uncertainty(
     axis.set_xlabel(r"pull $(\log \hat r - \log r)\,/\,\hat\sigma$")
     axis.set_ylabel("Density")
     axis.set_xlim(-6, 6)
-    axis.set_ylim(0, None)
+    axis.set_ylim(0, 0.58)  # room for the legend above the unit Gaussian
     save(figure, output, "uncertainty_pull")
 
     figure, axis = plt.subplots(figsize=(WIDTH, 2.9), constrained_layout=True)
@@ -584,7 +584,9 @@ def networks_curve(
                 result = spread(members.log_r[chosen], members.log_r_var[chosen], members.n_samples)
                 rows["sigma"].append(float(result["std"].mean()))
                 sigmas.append(result["std"][probe])
-                rows["pull_width"].append(pull_summary((result["mean"] - truth) / result["std"])["width_central_68"])
+                rows["pull_width"].append(
+                    pull_summary((result["mean"] - truth) / np.clip(result["std"], 1e-12, None))["width_central_68"]
+                )
             else:  # one network without weight samples has no spread
                 rows["sigma"].append(float("nan"))
                 rows["pull_width"].append(float("nan"))
@@ -689,7 +691,7 @@ def main() -> None:
             other = needle.load(args.results, device=args.device, scale=scale)
             scaled = Members(other, subset, bins, args.batch_size)
             result = spread(scaled.log_r, scaled.log_r_var, scaled.n_samples)
-            pull = (result["mean"] - subset["log_r_true"]) / result["std"]
+            pull = (result["mean"] - subset["log_r_true"]) / np.clip(result["std"], 1e-12, None)
             scan[str(scale)] = {
                 **pull_summary(pull),
                 "mean_sigma": float(result["std"].mean()),
