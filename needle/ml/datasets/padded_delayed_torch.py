@@ -51,6 +51,7 @@ class PaddedTorchDataset(IterableDataset, PaddedDatasetBase):
         self.shuffle_partitions = shuffle_partitions
         self.shuffle_events = shuffle_events
         self.random_seed = random_seed
+        self._n_passes = 0  # completed or started passes over the data, see `__iter__`
         self.kfold = kfold
 
         self.feature_names = features.fields
@@ -83,8 +84,14 @@ class PaddedTorchDataset(IterableDataset, PaddedDatasetBase):
                 indices. Finally, each event is yielded as a tuple of tensors
                 (features, labels) of shape (P, F).
         """
-        rng = np.random.default_rng(self.random_seed)
         self.worker_info = torch.utils.data.get_worker_info()
+        # A new order for every pass over the data: seeding with `random_seed` alone would present
+        # the events in the same order in every epoch. A DataLoader worker holds a fresh copy of
+        # this dataset in every epoch, so there the pass is identified by the seed torch gives the
+        # worker, which changes per epoch (and is reproducible under `seed_everything`).
+        pass_id = self.worker_info.seed if self.worker_info else self._n_passes
+        rng = np.random.default_rng([self.random_seed, pass_id])
+        self._n_passes += 1
 
         if self.kfold:
             if self.worker_info:
@@ -103,9 +110,9 @@ class PaddedTorchDataset(IterableDataset, PaddedDatasetBase):
                 partition_ids = rng.permutation(partition_ids)
             partitions = {p: None for p in partition_ids}
 
-        for partition_id, slicing_index in partitions.items():
-            features_partition = self.features_queue.load_partition_thread_safe(partition_id, slicing_index)
-            labels_partition = self.labels_queue.load_partition_thread_safe(partition_id, slicing_index)
+        for partition_id, event_ranges in partitions.items():
+            features_partition = self.features_queue.load_partition_thread_safe(partition_id, event_ranges)
+            labels_partition = self.labels_queue.load_partition_thread_safe(partition_id, event_ranges)
 
             features_tensor = self.convert_ak_to_tensor(
                 features_partition.compute(),

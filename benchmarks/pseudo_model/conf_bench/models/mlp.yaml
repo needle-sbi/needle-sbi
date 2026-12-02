@@ -1,0 +1,4 @@
+_target_: benchmarks.pseudo_model.models.MLPModule
+num_features: 16
+hidden_dim: 64
+n_hidden: 5

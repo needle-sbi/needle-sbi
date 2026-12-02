@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Type
 from urllib.parse import urlencode
@@ -14,6 +15,7 @@ import torch
 from lightning.pytorch.loggers import MLFlowLogger
 from omegaconf import OmegaConf
 
+from needle.ml.uncertainty import build_callback
 from needle.tasks.mixins.hydra import HydraParamsMixin
 from needle.utils.config_schema import EstimatorConfig, SystematicConfig
 from needle.utils.config_utils import (
@@ -24,6 +26,17 @@ from needle.utils.config_utils import (
 from needle.utils.logging import ColorFormatter
 
 logger = ColorFormatter.get_logger("training")
+
+
+def training_seed(estimator: str, systematic: str, ensemble: int, fold_index: int) -> int:
+    """A reproducible random seed that is different for every training of a run.
+
+    Without it every training starts from whatever random state its process happens to have. Local
+    workers are forked from one parent and inherit the same state, so all ensemble members of a
+    fold were initialised identically and trained into identical networks.
+    """
+    key = urlencode({"est": estimator, "syst": systematic, "ensem": ensemble, "fold": fold_index})
+    return zlib.crc32(key.encode())
 
 
 class BaseTrainingTask(HydraParamsMixin, luigi.Task):
@@ -200,6 +213,10 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
 
     def run(self) -> None:
         torch.set_float32_matmul_precision("high")
+        # Seed the model initialisation per (estimator, systematic, ensemble, fold): see `training_seed`.
+        lightning.seed_everything(
+            training_seed(self.estimator, self.systematic, self.ensemble, self.fold_index), workers=True
+        )
 
         if self.single:
             model_config = self.estimator_config.model_override
@@ -243,6 +260,13 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
             trainer_config,
             logger=mlflow_logger,
         )
+        # The uncertainty method of the estimator, if one is turned on, observes this training and
+        # stores its weight posterior in the checkpoint. It goes first so that a `ModelCheckpoint`
+        # saving at the end of an epoch already sees that epoch's update.
+        uncertainty_callback = build_callback(self.estimator_config.expands.ensembles.get("uncertainty"))
+        if uncertainty_callback is not None:
+            trainer.callbacks.insert(0, uncertainty_callback)  # type: ignore[attr-defined]
+
         trainer.fit(model=model, datamodule=data_module)
 
         checkpoint_path = Path(self.output()["ckpt"].path)

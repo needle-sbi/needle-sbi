@@ -61,14 +61,15 @@ def run(
 
     Args:
         task: Task class name to run, e.g. ``MainTask``, ``EnsembleTask``, ``TrainingTask``.
-        backend:
+        backend: Which workflow backend runs the task.
+
             - ``"law"`` shells out to ``law run`` and requires ``LAW_HOME``/``LAW_CONFIG_FILE``
-            to already be set, e.g. by sourcing ``setup.sh`` or calling
-                ``needle.api.configure_law()``.
-            - ``"b2luigi"`` (the default) runs in-process via ``b2luigi.cli.utils.process_task_instance()``
-                which is the same entry point the
-                ``b2luigi run`` CLI command itself uses. This requires a ``tasks.py`` at the
-                project root. The ``b2luigi`` console script must be on ``PATH`` on worker nodes too.
+              to already be set, e.g. by sourcing ``setup.sh`` or calling
+              ``needle.api.configure_law()``.
+            - ``"b2luigi"`` (the default) runs in-process via
+              ``b2luigi.cli.utils.process_task_instance()``, which is the same entry point the
+              ``b2luigi run`` CLI command itself uses. This requires a ``tasks.py`` at the
+              project root. The ``b2luigi`` console script must be on ``PATH`` on worker nodes too.
         config_file: Path to the Hydra config file. Defaults to `conf/config.yaml`
         results_path: Root directory for results. Defaults to `runs`
         batch_system: One of ``"local"``, ``"htcondor"``, ``"slurm"``, ``"lsf"`` (b2luigi only).

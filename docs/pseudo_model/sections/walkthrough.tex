@@ -1,0 +1,656 @@
+\section{Walk-through: a neural likelihood ratio for three-body decays}
+\label{sec:walkthrough}
+
+This section follows one complete example, from simulated events to a validated result. Every file
+it mentions is in \code{examples/three\_body\_ratio/}, and every number was produced by the run
+described here: \NNetworks{} networks, trained on the DESY NAF and evaluated on a \EvalDevice.
+
+\subsection{The task}
+
+Consider two hypotheses, $y=0$ and $y=1$, for how events $x$ are distributed. A classifier trained
+with binary cross-entropy on equally many events of each converges to
+\[
+  s(x) \;=\; \frac{p(x\,|\,y=1)}{p(x\,|\,y=0) + p(x\,|\,y=1)} ,
+\]
+and the likelihood ratio follows from the \emph{ratio trick}:
+\begin{equation}
+  r(x) \;=\; \frac{p(x\,|\,y=1)}{p(x\,|\,y=0)} \;=\; \frac{s(x)}{1 - s(x)} .
+  \label{eq:ratio}
+\end{equation}
+The ratio is an importance weight. Since
+\[
+  p(x\,|\,y=1) \;=\; r(x)\,p(x\,|\,y=0),
+\]
+weighting each event of a $y=0$ sample by $r(x)$ gives a sample distributed according to $y=1$.
+The example checks exactly this statement, event by event and in distributions.
+
+\paragraph{The two hypotheses.}
+Both describe the decay of a particle of mass $M = 1.864$\,GeV into three particles of mass
+$0.139$\,GeV. Because the masses are identical, both hypotheses populate the same phase space, so
+the ratio is finite everywhere. They differ in their resonances:
+
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+ & Resonances (channel, mass, width in GeV) & Relative phases \\
+\midrule
+$y=0$ & $s_{12}$: 0.77, 0.15 \quad $s_{23}$: 0.98, 0.07 & $0,\ 0$ \\
+$y=1$ & $s_{12}$: 0.77, 0.15 \quad $s_{23}$: 0.98, 0.07 \quad $s_{13}$: 0.98, 0.07 & $0,\ \pi/2,\ \pi$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+An event is the twelve numbers $(E, p_x, p_y, p_z)$ of the three decay products. The simulator
+also evaluates the exact density of any event under either hypothesis, so the exact ratio
+$r(x)$ is known and the learned one can be compared with it. The exact $\log r$ ranges from about
+$-7$ to $+6$ over the sample: the hypotheses overlap everywhere but differ strongly.
+
+\subsection{Step 1: prepare the data}
+
+The simulator returns events with importance weights. \code{generate.py} resamples them into
+unweighted events, mixes the two classes, and stores the exact log-densities of both hypotheses
+with every event. \code{to\_parquet.py} then writes the layout \needle{} reads.
+
+\begin{lstlisting}[language=bash]
+# in an environment with the three_body_decay simulator
+python generate.py --output data/ --n-train 250000 --n-test 100000
+# in the NEEDLE environment
+python to_parquet.py --input data/ --output data/
+\end{lstlisting}
+
+The result is a training file of 500\,000 events (250\,000 per hypothesis) in ten row groups, and
+an independent test file of 200\,000 events. \needle{} reads each row group as a partition, and
+the $k$-fold split is made of contiguous event ranges, which is why the classes are shuffled
+together before writing.
+
+\subsection{Step 2: describe the run}
+
+The configuration names one estimator and how often it is trained.
+
+\begin{lstlisting}[language=yaml]
+# conf/config.yaml
+results_path: "runs/three_body_ratio"
+
+estimators:
+  ratio:
+    model: ratio_classifier        # conf/models/ratio_classifier.yaml
+    datamodule: padded             # conf/datamodules/padded.yaml
+    dataset: three_body_ratio      # conf/datasets/three_body_ratio.yaml
+    trainer: default               # conf/trainers/default.yaml
+    expands:
+      ensembles: {num: 100, aggregation: {method: mean}}
+      folds:     {num: 10,  aggregation: {method: mean}}
+\end{lstlisting}
+
+\begin{lstlisting}[language=yaml]
+# conf/models/ratio_classifier.yaml
+_target_: needle.ml.lightning.models.ratio_classifier.RatioClassifierModule
+hidden_dim: 64
+n_hidden: 4
+lr: 0.002
+lr_decay: 0.8
+\end{lstlisting}
+
+Each network has four hidden layers of 64 units and is trained for 15 epochs. An ensemble member
+is an independently initialised network; a fold holds out a different tenth of the events for
+validation. The product is $100 \times 10 = 1000$ trainings. Scaling the example up or down is a
+matter of changing these two numbers.
+
+\subsection{Step 3: run the orchestrator}
+
+One call starts everything. \code{MainTask} resolves the configuration, builds the graph of
+\cref{fig:walkdag} and runs it.
+
+\begin{lstlisting}[language=Python]
+import needle
+
+needle.run(
+    "MainTask",
+    config_file="conf/config.yaml",
+    results_path="runs/three_body_ratio",
+    workers=20,     # training tasks run at the same time
+)
+\end{lstlisting}
+
+The same run can be started from a shell with either back end:
+
+\begin{lstlisting}[language=bash]
+b2luigi run MainTask --config-file conf/config.yaml \
+    --results-path runs/three_body_ratio --workers 20
+
+law run needle.tasks.law.main.MainTask --config-file conf/config.yaml \
+    --results-path runs/three_body_ratio --workers 20 --local-scheduler
+\end{lstlisting}
+
+\code{train.py} in the example directory wraps the first form and sets the data path. The
+orchestrator skips tasks whose outputs exist, so an interrupted run continues where it stopped.
+To dispatch the trainings to a batch system instead of local workers, pass
+\code{batch\_system="htcondor"} or \code{"slurm"}; this was not exercised for this document.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize, >={Stealth[length=1.8mm]},
+  task/.style={draw=rule, fill=white, rounded corners=2pt, minimum height=5.5mm, inner sep=2.5pt},
+  agg/.style={task, draw=norange, fill=norange!14},
+  train/.style={task, draw=nblue, fill=nblue!12, minimum width=7mm},
+  dots/.style={muted}]
+  \node[task] (main) at (0,0) {\code{MainTask}};
+  \node[agg] (est) at (0,-1.0) {\code{EstimatorTask} \code{ratio}};
+  \node[agg] (sys) at (0,-2.0) {\code{SystematicTask} \code{nominal}};
+  \node[agg] (e0) at (-4.6,-3.3) {\code{EnsembleTask} 0};
+  \node[agg] (e1) at (-0.6,-3.3) {\code{EnsembleTask} 1};
+  \node[dots] (ed) at (2.2,-3.3) {$\cdots$};
+  \node[agg] (e99) at (4.8,-3.3) {\code{EnsembleTask} 99};
+  \draw[->] (main) -- (est); \draw[->] (est) -- (sys);
+  \draw[->] (sys) -- (e0); \draw[->] (sys) -- (e1); \draw[->] (sys) -- (e99);
+  \foreach \e/\cx in {e0/-4.6, e1/-0.6, e99/4.8}{
+    \foreach \k/\dx/\lab in {0/-1.25/0, 1/-0.45/1, 9/1.25/9}{
+      \node[task, minimum width=7mm] (\e f\k) at (\cx+\dx,-4.55) {F\lab};
+      \node[train] (\e t\k) at (\cx+\dx,-5.55) {T};
+      \draw[->] (\e) -- (\e f\k); \draw[->] (\e f\k) -- (\e t\k);
+    }
+    \node[dots] at (\cx+0.4,-4.55) {$\cdots$};
+    \node[dots] at (\cx+0.4,-5.55) {$\cdots$};
+  }
+  \node[muted, anchor=west] at (6.3,-1.0) {};
+  \draw[decorate, decoration={brace, mirror, amplitude=4pt}, muted] (-6.2,-6.0) -- (6.4,-6.0)
+    node[midway, below=5pt, muted] {$100 \times 10 = 1000$ \code{TrainingTask}s, each training one classifier};
+  \node[muted, anchor=east] at (-2.3,-1.0) {aggregation point: systematics};
+  \node[muted, anchor=east] at (-2.3,-2.0) {aggregation point: 100 members};
+  \node[muted, anchor=east] at (-6.0,-3.3) {};
+  \node[muted, anchor=west] at (6.25,-3.3) {$\leftarrow$ 10 folds each};
+\end{tikzpicture}
+\caption{The graph executed in this example. \code{F} is a \code{FoldTask} and \code{T} a
+\code{TrainingTask}. Blue nodes train a network. Orange nodes train nothing: each one
+becomes an aggregation point of the pseudo-model, where the outputs arriving from below are
+averaged. In total 1000 networks are trained and 2103 tasks are scheduled.}
+\label{fig:walkdag}
+\end{figure}
+
+The \NNetworks{} trainings took \TrainHours{} hours with \TrainWorkers{} local workers on one
+20-core node, training on the CPU. All 2103 tasks completed. A single training alone takes about two minutes;
+the rest of the \TaskMinutes{} minutes per task is orchestration overhead and contention between
+the workers, discussed in \cref{sec:limits}. Each checkpoint records its validation loss; over the
+\NNetworks{} checkpoints, which are all distinct, it is \ValLossMean{} with a spread of \ValLossStd{}, against
+\ValLossOptimal{} for the exact ratio.
+
+When the last training has finished, \code{MainTask} writes \code{dag\_snapshot.json}. The run
+directory now contains 1000 checkpoints:
+
+\dirtree{%
+.1 runs/three\_body\_ratio/.
+.2 config.yaml.
+.2 dag\_snapshot.json\DTcomment{1000 entries}.
+.2 est\_\_ratio/syst\_\_nominal/.
+.3 ensem\_\_0/.
+.4 fold\_\_0/model.ckpt.
+.4 \dots.
+.4 fold\_\_9/model.ckpt.
+.3 \dots.
+.3 ensem\_\_99/\DTcomment{10 folds each}.
+}
+
+\subsection{Step 4: load the run as one model}
+
+From here on the orchestrator is no longer involved.
+
+\begin{lstlisting}[language=Python]
+import needle
+
+model = needle.load("runs/three_body_ratio")
+print(model.plan)
+\end{lstlisting}
+
+\lstinputlisting[basicstyle=\ttfamily\footnotesize]{sections/plan.txt}
+
+All \NNetworks{} networks have the same fingerprint, so they form a single group. The plan also
+shows the inverted graph: ten folds are averaged into each ensemble member, and one hundred
+members into the estimator.
+
+Using the model is one line per quantity:
+
+\begin{lstlisting}[language=Python]
+s = model(x)                    # classifier score, shape [batch, 1]
+r = model.density_ratio(x)      # r(x) = s / (1 - s)
+per_network = model.members(x)  # [1, 100, 10, batch, 1]: every network separately
+\end{lstlisting}
+
+Here \code{x} is a tensor of shape \code{[batch, 12]} holding the four-vectors. The networks carry
+their own input standardisation, so raw values are passed.
+
+\subsection{Step 5: check that the combined networks do their job}
+
+\code{evaluate.py} loads the run, evaluates the \NTestEvents{} test events and draws the figures
+below. The test events were not used in any training.
+
+\begin{lstlisting}[language=bash]
+python evaluate.py --results runs/three_body_ratio \
+    --test data/three_body_ratio_test.parquet --output figures/
+\end{lstlisting}
+
+\paragraph{Reweighting one hypothesis into the other.}
+\Cref{fig:marginals} is the direct test of $p(x|y=1) = r(x)\,p(x|y=0)$, one observable per panel.
+In each upper pane the solid blue histogram is the $y=0$ sample and the dashed red one the $y=1$
+sample. The black points are the $y=0$ events again, each weighted by the pseudo-model's
+$\hat r(x)$. They follow the red histogram, including the resonance in $m^2_{13}$ that is absent
+from $y=0$ altogether.
+
+The two lower panes are ratios to the $y=1$ histogram. The first shows the $y=0$ sample itself,
+that is, how different the two hypotheses are: more than a factor of four at the $m^2_{13}$
+resonance.
+The second shows the reweighted sample on a much finer scale, together with the same quantity
+computed with the exact $r(x)$ (dotted), which is the best any estimator could do with this
+sample.
+
+The points carry no error bars. The grey band around one is the statistical uncertainty of the
+plotted ratio, from both samples; a point inside the band agrees with one. The band is wide where
+the reweighting is expensive: the weights concentrate the $y=0$ sample on few events there. The
+ochre band adds the uncertainty of the estimate itself, from the spread of the \NNetworks{}
+networks (\cref{sec:uncertainty}): every network reweights the sample, and the band is the spread
+of the resulting histograms. It is barely visible outside the grey one. With this test sample, the
+statistical uncertainty of the closure test is larger than the disagreement between the networks.
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}{0.49\linewidth}\includegraphics[width=\linewidth]{figures/closure_m12}\end{subfigure}\hfill
+\begin{subfigure}{0.49\linewidth}\includegraphics[width=\linewidth]{figures/closure_m23}\end{subfigure}\\[4pt]
+\begin{subfigure}{0.49\linewidth}\includegraphics[width=\linewidth]{figures/closure_m13}\end{subfigure}\hfill
+\begin{subfigure}{0.49\linewidth}\includegraphics[width=\linewidth]{figures/closure_E1}\end{subfigure}
+\caption{Closure in the three invariant masses and in the energy of the first particle. Upper
+panes: the two hypotheses and the $y=0$ events weighted by the learned ratio (points). Middle
+panes: ratio of the $y=0$ to the $y=1$ histogram. Lower panes: ratio of the reweighted $y=0$
+histogram to the $y=1$ histogram, with the exact $r(x)$ dotted. Grey bands: statistical
+uncertainty of the ratio. Ochre bands: statistical and network uncertainty combined.}
+\label{fig:marginals}
+\end{figure}
+
+\Cref{fig:dalitz} shows the same test on the Dalitz plane, where the full structure of the decay
+is visible. The reweighted sample acquires the diagonal band of the $s_{13}$ resonance and loses
+the excess at the crossing of the two original bands.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/closure_dalitz}
+\caption{Dalitz plane of the two hypotheses and of the reweighted $y=0$ sample. Right: ratio of
+the reweighted sample to the $y=1$ sample on a coarser grid, for bins with at least 50 events.}
+\label{fig:dalitz}
+\end{figure}
+
+A $\chi^2$ per bin between the reweighted $y=0$ sample and the $y=1$ sample on the Dalitz plane
+summarises the agreement:
+
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Weight applied to the $y=0$ events & $\chi^2$ per bin & Effective sample size \\
+\midrule
+none & \ChiNone & 100\,\% \\
+one network & \ChiSingle & \EssSingle\,\% \\
+pseudo-model (\NNetworks{} networks) & \ChiPseudo & \EssPseudo\,\% \\
+exact $r(x)$ & \ChiTrue & \EssTrue\,\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The effective sample size, $(\sum_i w_i)^2 / \sum_i w_i^2$ as a fraction of the number of events,
+is the price of reweighting: it is set by how different the hypotheses are, and the exact ratio
+pays it too.
+
+\paragraph{Event by event.}
+\Cref{fig:truth} compares the learned $\log r(x)$ with the exact one for every test event. The
+correlation is \CorrPseudo{} for the pseudo-model. The learned ratio flattens where the exact
+ratio is very small, below $\log r \approx -2.5$: these are regions that $y=1$ almost never
+populates, so the classifier sees few examples there. The single network shown flattens in the same way, and so does the
+average: this error is shared and does not average out.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/ratio_vs_truth}
+\caption{Learned against exact $\log r(x)$ for the test events, for one network and for the
+pseudo-model. The dashed line is perfect agreement.}
+\label{fig:truth}
+\end{figure}
+
+\paragraph{What the many networks are for.}
+\Cref{fig:accuracy} draws random subsets of the ensemble and asks two questions of each: how
+accurate is their average, and what do they say about its uncertainty.
+
+\emph{The average improves a little.} A single network has an error on $\log r$ of
+\RmseOneMedian{} at the median, and between 0.200 and 0.219 for the central 68\,\% of networks.
+Averaging brings this to \RmseAllMedian{}, a reduction of about 7\,\%, and removes the dependence
+on which networks were drawn (panel a). The gain is reached with about ten networks; from ten to
+\NNetworks{} the curve is flat. A fortunate single network can match the average: the one drawn
+for \cref{fig:truth} and for the table above has an error of \RmseSingle{}. In this example a
+thousand networks are not measurably more accurate than ten.
+
+\emph{The uncertainty is what the networks add.} One network gives one number per event and no
+indication of how much to trust it. Several networks give a spread, and the spread is an estimate
+$\hat\sigma(x)$ of how much the answer depends on the initialisation and on the held-out tenth of
+the data. Averaged over the test events it is \SigmaEnsemble{} in $\log r$ (panel b). With two
+networks the estimate is low by a fifth and scatters widely from one pair to the next (band); from
+about ten networks its average is stable.
+
+\emph{A large ensemble makes the uncertainty precise.} The average over events hides how well the
+uncertainty of a \emph{single} event is known, which is what an analysis uses. Panel c shows it:
+the relative precision of $\hat\sigma(x)$ follows $1/\sqrt{2(N-1)}$, the precision of a standard
+deviation estimated from $N$ values. Ten networks determine the uncertainty of an event to
+\PrecisionTen\,\%, one hundred to \PrecisionHundred\,\%. This, and not the accuracy of the mean,
+is the return on a large ensemble, and it keeps growing where panel a is flat.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/networks}
+\caption{Random subsets of the \NNetworks{} networks. (a) Error of their average. (b) Their
+spread, as an estimate of the uncertainty of $\log \hat r$, averaged over the test events. Lines:
+median over subsets; bands: 16th to 84th percentile. (c) Scatter of that estimate between subsets
+for single events, relative to its value from all networks (median over events), with the
+expectation for a standard deviation estimated from $N$ values. Subsets of more than half of the
+networks are omitted in (c): they overlap too much to scatter independently.}
+\label{fig:accuracy}
+\end{figure}
+
+\paragraph{Does the uncertainty cover the error?}
+Because the exact ratio is known here, the uncertainty can be tested. The pull
+$(\log\hat r - \log r)/\hat\sigma$ of every test event should follow a unit Gaussian if
+$\hat\sigma$ describes the error. It does not quite (\cref{fig:pullensemble}): the central 68\,\%
+of the pulls span $\pm\PullEnsemble$ instead of $\pm 1$, and \CoverEnsemble\,\% of the events lie
+within one $\hat\sigma$ of the exact value instead of 68\,\%. The spread between the networks
+therefore accounts for a real part of the error but underestimates it by a factor of about
+\PullEnsemble.
+
+The right panel groups the events by their predicted uncertainty. The uncertainty ranks events
+correctly: where it is larger, the error is larger. Over most of its range it is low by a factor
+of about 1.5, and for the 4\,\% of events with the largest predicted uncertainty by a factor of
+four.
+
+The reason is the one given in \cref{sec:uncertainty}: the networks share an architecture, a
+training length and, apart from one tenth each, a training sample. The error from these is common
+to all of them; averaging cannot remove it and the spread cannot see it. Two things follow. First,
+an ensemble uncertainty should be reported as a lower bound unless it has been checked, as here.
+Second, there is room for a method that widens what the spread sees. Step 8 applies the first one,
+SWAG, to this example.
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}{0.47\linewidth}\includegraphics[width=\linewidth]{figures/uncertainty_pull}\end{subfigure}\hfill
+\begin{subfigure}{0.47\linewidth}\includegraphics[width=\linewidth]{figures/uncertainty_calibration}\end{subfigure}
+\caption{Test of the ensemble uncertainty against the exact ratio. Left: pull of $\log \hat r$
+with the spread between the \NNetworks{} networks as uncertainty. Right: events grouped by their
+predicted uncertainty, against the error actually observed in each group; on the diagonal the
+uncertainty would be exact.}
+\label{fig:pullensemble}
+\end{figure}
+
+\subsection{Step 6: the three execution methods on this run}
+
+The same \NNetworks{}-network model was timed with each method on the \EvalDevice{}, with the
+input already on the device (\cref{fig:walkmethods}). Times are milliseconds per call, the median
+of five calls after two warm-up calls.
+
+\begin{center}\small
+\begin{tabular}{@{}\TimingColumns@{}}
+\toprule
+\TimingHeader
+\midrule
+\TimingRows
+\bottomrule
+\end{tabular}
+\end{center}
+
+For small batches the serial method pays for \NNetworks{} separate forward calls
+(\TimingSerialSmallest\,ms), while the vectorised method evaluates all networks in one call
+(\TimingVectorSmallest\,ms). At \TimingLargestBatch{} events the two are close
+(\TimingSerialLargest\,ms against \TimingBestLargest\,ms): the device is saturated either way.
+At that size the activations of \NNetworks{} networks do not fit in the 16\,GB of the card in one
+vectorised call, so the call is split into chunks of networks; the automatic mode sizes the chunks
+from the free memory it measures, and the vectorised mode halves them until the call fits. The
+automatic mode follows the faster method at each batch size. This node has a single GPU; the
+parallel method is measured on the same run in the next step.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.55\linewidth]{figures/execution_methods}
+\caption{Time per call of the pseudo-model of this run for each execution method.}
+\label{fig:walkmethods}
+\end{figure}
+
+\subsection{Step 7: the same run on several GPUs}
+\label{sec:walkdevices}
+
+Passing \code{devices=} splits the networks into one shard per GPU. Each shard holds its share of
+the stacked weights and runs under the chosen execution method, so with the vectorised or
+automatic method the networks are vectorised \emph{within} each GPU while the GPUs work at the same
+time.
+
+\begin{lstlisting}[language=Python]
+model = needle.load("runs/three_body_ratio", devices=4)
+s = model(x)        # same result, same member order
+\end{lstlisting}
+
+To compare like with like, \code{time\_devices.py} loads the same \NNetworks{}-network run with
+each method on one, two and four cards of a node with four Tesla V100 (32\,GB), and times it as in
+step 6. The one-card rows are the baseline on the same hardware, so the P100 numbers of step 6 are
+not mixed in. \Cref{tab:walkdevices} and \cref{fig:walkdevices} give the result; the outputs of
+all nine configurations agree to $2\times10^{-7}$.
+
+\begin{table}[htbp]
+\centering\small
+\input{sections/devices_table}
+\caption{Time per call in milliseconds of the \NNetworks{}-network pseudo-model on Tesla V100
+cards, by batch size in events. Last rows: time of the automatic method on one card divided by its
+time on two and four cards.}
+\label{tab:walkdevices}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/execution_devices}
+\caption{Time per call of the pseudo-model of this run on one, two and four Tesla V100 cards, for
+each execution method.}
+\label{fig:walkdevices}
+\end{figure}
+
+Three observations.
+
+\begin{description}[leftmargin=1.5em, style=nextline]
+\item[Vectorising across GPUs scales once one card is busy.]
+  From 16\,384 events upwards four cards are 3.6 to 3.8 times faster than one, and two cards 1.9
+  to 2.0 times. The largest workload, \NNetworks{} networks on 131\,072 events, takes 0.30\,s on
+  four cards against 1.13\,s vectorised and 3.47\,s serial on one.
+\item[Small batches become slower.]
+  Copying the batch to every card and collecting the outputs costs 6 to 8\,ms per call. At 256
+  events one card needs 3\,ms, so four cards are 2.7 times slower. The break-even is near 1\,000
+  events for this model. The number of devices is not chosen automatically
+  (\cref{sec:limits}).
+\item[On this card vectorising pays at every batch size.]
+  On one V100 the vectorised method is 68 times faster than the serial one at 256 events and
+  still 3 times faster at 131\,072, whereas on the P100 of step 6 the two met at large batches.
+  The vectorised method does the same work in 8.6\,ns per network and event on the V100 against
+  18\,ns on the P100; the serial method did not speed up with the newer card. The reason was not
+  investigated.
+\end{description}
+
+Loading the run, which the timings exclude, took about 10\,s for \NNetworks{} checkpoints in
+every configuration once the files were in the file-system cache, and about a minute the first
+time.
+
+\subsection{Step 8: uncertainty with SWAG}
+\label{sec:walkuncertainty}
+
+Steps 1 to 7 used a plain ensemble: its uncertainty is the spread between independently trained
+networks, and step 5 found that it covers the error only partly. This step repeats the example
+with the first uncertainty method of \cref{sec:uncertainty} turned on, so that every network also
+carries a posterior over its own weights.
+
+\paragraph{Training.}
+Nothing changes in the configuration files; the method is turned on by overrides, which
+\code{train.py} sets from its arguments:
+
+\begin{lstlisting}[language=bash]
+python train.py --data data/three_body_ratio_train.parquet \
+    --results runs/three_body_ratio_swag --ensembles 10 --folds 10 --workers 20 \
+    --epochs 35 --uncertainty swag --swag-start 15 --swag-lr 3e-4 --swag-rank 20
+\end{lstlisting}
+
+The first 15 epochs are the training of the previous steps. For 20 further epochs the learning
+rate is held at $3\times10^{-4}$ and SWAG records the weights after each, keeping all 20
+deviations. The run trains \SwagNetworks{} networks instead of 1000: with \SwagSamples{} weight
+samples each, the pseudo-model evaluates \SwagMembers{} networks, twice as many as before. Step 5
+showed that ten networks already fix the mean and one hundred determine the spread to
+\PrecisionHundred\,\%. The run took \SwagTrainMinutes{} minutes with \TrainWorkers{} workers.
+
+\paragraph{Choosing the learning rate.}
+The width of a SWAG posterior follows the learning rate held while it records
+(\cref{sec:uncertainty}). Three values were tried on small runs of four networks, and judged by
+the pull against the exact ratio:
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+SWAG learning rate & within & between & total $\hat\sigma$ & pull width & within $1\hat\sigma$ \\
+\midrule
+$1\times10^{-4}$ & 0.025 & 0.082 & 0.087 & 1.46 & 52\,\% \\
+$3\times10^{-4}$ & 0.050 & 0.080 & 0.097 & 1.12 & 62\,\% \\
+$1\times10^{-3}$ & 0.092 & 0.071 & 0.121 & 0.82 & 76\,\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+These are averages over 50\,000 test events for two ensemble members and two folds, at the default
+scale of 0.5; with two folds each network saw half of the training events, so the numbers are not
+comparable to the full runs. The spread within a network grows almost in proportion to the
+learning rate, from a third of the spread between networks to more than it. $3\times10^{-4}$ was
+chosen as the value whose pull width is closest to one. This choice used the exact ratio. An
+analysis without one has to make it on a closure test of its own.
+
+\paragraph{Loading.}
+The run loads like any other. The plan shows the weight samples, and \code{members} has one more
+axis:
+
+\begin{lstlisting}[language=Python]
+model = needle.load("runs/three_body_ratio_swag")
+print(model.plan)
+\end{lstlisting}
+\lstinputlisting[basicstyle=\ttfamily\footnotesize]{sections/plan_swag.txt}
+\begin{lstlisting}[language=Python]
+per_network = model.members(x)     # [1, 10, 10, 20, batch, 1]
+mean, std, within, between = model.uncertainty(x, transform=needle.log_density_ratio)
+\end{lstlisting}
+
+\paragraph{Does it cover the error now?}
+\Cref{fig:pullswag} repeats the test of step 5 on this run, once with the spread between the
+\SwagNetworks{} networks alone and once with the weight samples included.
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Uncertainty of $\log\hat r$ & mean $\hat\sigma$ & pull width & within $1\hat\sigma$ & within $2\hat\sigma$ \\
+\midrule
+Step 5: spread between \NNetworks{} networks & \SigmaEnsemble & \PullEnsemble & \CoverEnsemble\,\% & \CoverEnsembleTwo\,\% \\
+This run: spread between \SwagNetworks{} networks & \SwagSigmaBetween & \SwagPullBetween & \SwagCoverBetween\,\% & \SwagCoverTwoBetween\,\% \\
+This run: with SWAG weight samples & \SwagSigmaTotal & \SwagPullTotal & \SwagCoverTotal\,\% & \SwagCoverTwoTotal\,\% \\
+\midrule
+An exact uncertainty & & 1.00 & 68\,\% & 95\,\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The pull width is half the range that holds the central 68\,\% of the pulls. Within a network the
+weight samples spread by \SwagSigmaWithin{} on average, about as much as the networks differ from
+each other (\SwagSigmaBetween). Adding the two in quadrature brings the pull width from
+\SwagPullBetween{} to \SwagPullTotal, and the share of events within one $\hat\sigma$ of the exact
+value from \SwagCoverBetween\,\% to \SwagCoverTotal\,\%. The calibration curve, which lies above the
+diagonal by a factor of about 1.5 for the spread between networks, follows it over most of its
+range once the weight samples are included.
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}{0.47\linewidth}\includegraphics[width=\linewidth]{figures/swag_uncertainty_pull}\end{subfigure}\hfill
+\begin{subfigure}{0.47\linewidth}\includegraphics[width=\linewidth]{figures/swag_uncertainty_calibration}\end{subfigure}
+\caption{Test of the uncertainty of the SWAG run against the exact ratio, as in
+\cref{fig:pullensemble}. Solid: spread between the \SwagNetworks{} trained networks only. Dashed:
+with \SwagSamples{} weight samples per network.}
+\label{fig:pullswag}
+\end{figure}
+
+Three reservations belong with this result.
+
+\begin{description}[leftmargin=1.5em, style=nextline]
+\item[It still undercovers, most where it matters most.]
+  \SwagCoverTotal\,\% is not 68\,\%. For the 4\,\% of events with the largest predicted
+  uncertainty the observed error is three times the prediction (the last point of the calibration
+  curve). The tails of the pull distribution are therefore heavier than Gaussian: its
+  root-mean-square is 1.37.
+\item[The agreement was tuned.]
+  The learning rate was chosen with the exact ratio in hand. The table below shows that the scale
+  has the same effect: doubling it to 1.0 gives a pull width of 0.95. Neither number comes from
+  the method. What the method contributes is the \emph{shape}: where the uncertainty is larger and
+  how the weights move together.
+\item[The error common to all networks is still not seen.]
+  SWAG widens the spread around each solution. It does not vary the architecture or the training
+  sample.
+\end{description}
+
+\begin{center}\small
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+Scale $s$ & mean $\hat\sigma$ & pull width & within $1\hat\sigma$ & within $2\hat\sigma$ & RMSE of $\log\hat r$ \\
+\midrule
+\SwagScaleRows
+\bottomrule
+\end{tabular}
+\end{center}
+
+The scale is changed when loading, \code{needle.load(..., scale=1.0)}, without retraining. The
+table uses the first 50\,000 test events.
+
+\paragraph{What it costs in accuracy.}
+The same checkpoints can be read in three ways, which separates the effect of the longer training
+from that of the sampling:
+
+\begin{center}\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+Networks averaged & RMSE of $\log\hat r$ \\
+\midrule
+Step 5: \NNetworks{} networks, 15 epochs & \RmsePseudo \\
+This run, trained weights (\code{samples=0}) & \SwagRmseTrained \\
+This run, SWAG means (\code{samples=1, scale=0}) & \SwagRmseMean \\
+This run, \SwagSamples{} weight samples per network & \SwagRmseSamples \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The run is more accurate than that of step 5 because it trained for 20 more epochs at a learning
+rate that the decaying schedule of step 5 had long left behind; this is a statement about the
+training recipe of the example, not about SWAG. Averaging over weight samples instead of using the
+trained weights costs 3\,\% in accuracy. The closure $\chi^2$ per bin on the Dalitz plane is
+\SwagChi{}, against \ChiPseudo{} in step 5.
+
+\paragraph{The uncertainty in the closure test.}
+\Cref{fig:closureswag} is the $m^2_{13}$ panel of \cref{fig:marginals} for this run. The ochre
+band, the uncertainty of the reweighted histogram from all \SwagMembers{} networks, is now visible
+outside the statistical one, and \cref{fig:networksswag} shows that a single network already
+carries an uncertainty.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.5\linewidth]{figures/swag_closure_m13}\\[6pt]
+\includegraphics[width=\linewidth]{figures/swag_networks}
+\caption{The SWAG run. Top: closure in $m^2_{13}$ as in \cref{fig:marginals}; the network
+uncertainty now includes the weight samples. Bottom: as \cref{fig:accuracy} for subsets of the
+\SwagNetworks{} networks, each with its \SwagSamples{} weight samples. A single network has an
+uncertainty of its own, the spread of its samples, and the uncertainty of an event is better
+determined than by a plain ensemble of the same size (c), because the part within the networks is
+an average over all samples.}
+\label{fig:closureswag}\label{fig:networksswag}
+\end{figure}
+
+\paragraph{Summary of the example.}
+Many networks change the mean little and are worth training for the uncertainty: one hundred
+determine it to \PrecisionHundred\,\% per event. The spread between them is a lower bound that
+covered \CoverEnsemble\,\% of events where 68\,\% were due. With SWAG posteriors, at a learning
+rate chosen on this closure test, the uncertainty of the pseudo-model output covered
+\SwagCoverTotal\,\%, at the cost of twenty more training epochs and twenty times as many forward
+passes per network.

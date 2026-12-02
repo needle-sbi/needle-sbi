@@ -1,0 +1,33 @@
+# Grid scanned by `python -m benchmarks.pseudo_model.run`.
+# One job per (ensembles, folds, network size); every strategy and batch size is timed inside a job.
+n_networks:
+  ensembles: [2, 5, 10]
+  folds: [2, 5, 10]
+
+# Inference batch sizes (events per call).
+batch_sizes: [128, 1024, 16384]
+
+num_features: 16
+
+network_size:
+  # Per-network parameter count, log-uniform between these bounds.
+  param_range: [26000, 2000000]
+  n_points: 6
+  series:
+    - {type: fixed_n_hidden, n_hidden: 5, name_prefix: nh05}
+    - {type: fixed_n_hidden, n_hidden: 15, name_prefix: nh15}
+    - {type: fixed_hidden_dim, hidden_dim: 128, name_prefix: hd128}
+
+strategies:
+  - estimator_sequential
+  - estimator_parallel
+  - estimator_vectorized
+  - pseudo_sequential
+  - pseudo_vectorized
+  - pseudo_auto
+
+benchmark:
+  warmup_iterations: 3
+  max_tests: 50          # timed calls per (strategy, batch size) ...
+  min_tests: 5
+  time_budget_s: 3.0     # ... stopping early once this much time is spent, after min_tests
