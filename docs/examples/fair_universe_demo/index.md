@@ -42,12 +42,18 @@ law run DownstreamTask \
 See [Usage](../../setup/usage.md), [LAW Tasks](../../concepts/law_tasks.md) and
 [b2luigi Tasks](../../concepts/b2luigi_tasks.md) for the full per-backend CLI reference.
 
-Running with b2luigi is simply
+Running with b2luigi requires a preliminary setup step:
+
+```bash
+needle init --backend b2luigi --no-conf
+```
+
+This creates the `tasks.py' file which registers the tasks from the example. From there:
 
 ```bash
 b2luigi run DownstreamTask \
     --param downstream=plot \
-    --param config-file conf/config.yaml
+    --param config_file=conf/config.yaml
 
 ```
 
