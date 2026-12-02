@@ -95,11 +95,13 @@ docs = [
 [project.scripts]
 needle = "needle.cli:main"
 
-[tool.hatch.build.targets.wheel]
-packages = ["needle"]
+[tool.hatch.build]
 # .gitignore excludes law.cfg, setup.sh, index and conf/ (project-level files),
 # which hatch would otherwise skip; the scaffolding templates must ship.
 artifacts = ["needle/templates/**"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["needle"]
 
 [tool.hatch.metadata]
 allow-direct-references = true
