@@ -421,6 +421,28 @@ class TestB2LuiDownstreamTaskBranching:
         )
         assert dt_a.task_id != dt_b.task_id
 
+    def test_chained_downstream_inherits_training_results_path(
+        self, config_factory: MainConfigFactory, tmp_path: Path
+    ) -> None:
+        config_file = _write_config(config_factory(), tmp_path)
+
+        dt = DownstreamTask(
+            config_file=config_file,
+            downstream="my_task",
+            results_path=str(tmp_path),
+        )
+        dt.config = MainConfig(
+            results_path_downstream="runs/downstream",
+            downstream_tasks={
+                "my_task": DownstreamTaskConfig(args={"_target_": "some.module.Task"}, requires=["upstream_task"]),
+                "upstream_task": DownstreamTaskConfig(args={"_target_": "some.module.Other"}),
+            },
+        )
+        deps = dt.requires()
+        assert [dep.downstream for dep in deps] == ["upstream_task"]
+        # The chained task must keep the training root so it finds the main DAG's snapshot.
+        assert deps[0].results_path == str(tmp_path)
+
 
 # ---------------------------------------------------------------------------
 # Backend isolation: all b2luigi backend tasks are b2luigi.Task, none are law

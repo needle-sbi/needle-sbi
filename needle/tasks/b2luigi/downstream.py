@@ -86,7 +86,9 @@ class DownstreamTask(BaseDownstreamMixin, b2luigi.Task):
             for downstream_dep in self.downstream_config.requires:
                 deps.append(
                     DownstreamTask(
-                        results_path=self.downstream_results_path,
+                        # Keep the training root so the snapshot is found; downstream outputs
+                        # still come from the `${results_path_downstream}` config interpolations.
+                        results_path=self.results_path,
                         downstream=downstream_dep,
                         config_file=self.config_file,
                         hydra_overrides=self.hydra_overrides,

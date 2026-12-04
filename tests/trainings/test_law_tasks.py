@@ -553,15 +553,19 @@ class TestLawDownstreamTaskBranching:
             branch=0,
         )
         dt.config = MainConfig(
+            results_path_downstream="runs/downstream",
             downstream_tasks={
                 "my_task": DownstreamTaskConfig(args={"_target_": "some.module.Task"}, requires=["upstream_task"]),
                 "upstream_task": DownstreamTaskConfig(args={"_target_": "some.module.Other"}),
-            }
+            },
         )
         deps = dt.requires()
         assert "upstream_task" in deps
         assert isinstance(deps["upstream_task"], DownstreamTask)
         assert deps["upstream_task"].downstream == "upstream_task"
+        # The chained task must keep the training root so it finds the main DAG's snapshot.
+        assert deps["upstream_task"].results_path == str(tmp_path)
+        assert Path(deps["upstream_task"].snapshot_path) == tmp_path / "dag_snapshot.json"
 
 
 # ---------------------------------------------------------------------------

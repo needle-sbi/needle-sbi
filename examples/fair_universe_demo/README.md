@@ -137,3 +137,30 @@ To use these tasks as downstream tasks in NEEDLE:
    ```bash
    law run DownstreamTask --downstream histogram
    ```
+
+The checked-in `conf/config.yaml` already registers `histogram` and `neyman` (plus the rest of the
+analysis chain). `neyman` declares `requires: ["histogram"]`, so running it also runs `histogram`
+and, if needed, the full training pipeline. Both tasks are GPU-heavy (they fall back to CPU if none
+is available):
+
+```bash
+cd examples/fair_universe_demo
+
+# Histogram grid over JES/TES variations -> <results_path_downstream>/hist.json
+law run DownstreamTask --downstream histogram --config-file conf/config.yaml
+
+# Neyman construction -> <results_path_downstream>/neyman.json + calibration plots
+# (runs histogram first when hist.json is missing)
+law run DownstreamTask --downstream neyman --config-file conf/config.yaml
+
+# Against the real FAIR Universe data instead of the bundled test data
+law run DownstreamTask --downstream neyman --config-file conf/config.yaml \
+    --hydra-overrides "custom_settings.use_test_data=False"
+```
+
+`--results-path` is the **training** root (`runs/fair_universe_demo_*`, taken from `results_path` in
+the config by default). The analysis outputs (`hist.json`, `neyman.json`, plots) go to
+`results_path_downstream`, which the checked-in config sets to
+`<results_path>/stat_only_histogram_mu_one`. With the b2luigi backend, use
+`--param downstream=<name>` and `--param config_file=conf/config.yaml` instead of the corresponding
+law flags.
