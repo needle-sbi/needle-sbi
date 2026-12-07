@@ -39,8 +39,11 @@ class NeymanTask(PlottingMixin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-        if not self.hist_path.endswith(".json") and not os.path.exists(Path(self.hist_path).parent):
+        if not (self.hist_path.endswith(".json") and Path(self.hist_path).exists()):
             raise FileNotFoundError(f"Argument `hist_path`='{self.hist_path}' must point to a valid .json file")
+
+        if not (self.snapshot_path.endswith(".json") and Path(self.snapshot_path).exists()):
+            raise FileNotFoundError(f"Argument `snapshot_path`='{self.snapshot_path}' must point to a valid .json file")
 
     def output(self):  # type: ignore
         plots = super().output()
