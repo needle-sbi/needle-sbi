@@ -90,9 +90,11 @@ def aggregate_siblings(
 
     The Tensors are first stacked around the outer dimension (`dim=0`), then aggregated according to
     the method. Supported built-in methods (matching available keys in ``AggregationSpec``) are:
-        - "mean": `mean()`
-        - "sum": `sum()`, with std `sqrt(n_siblings) * spread` of the siblings
-        - "best": `outputs[metrics.argmin()]` (lower metric is better)
+
+    - "mean": `mean()`
+    - "sum": `sum()`, with std `sqrt(n_siblings) * spread` of the siblings
+    - "best": `outputs[metrics.argmin()]` (lower metric is better)
+
     Anything else is resolved as a dotted path to a user-supplied callable (see `Aggregator`); see
     ``docs/concepts/hydra_config.md`` for a worked example.
     """

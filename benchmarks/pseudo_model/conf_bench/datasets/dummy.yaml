@@ -1,0 +1,4 @@
+paths: ""
+features_columns: ['x']
+labels_columns: ['y']
+format: parquet

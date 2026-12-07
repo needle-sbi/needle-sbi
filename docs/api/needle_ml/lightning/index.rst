@@ -6,3 +6,4 @@ Lightning
 
    padded_datamodule
    mock_transformer
+   ratio_classifier

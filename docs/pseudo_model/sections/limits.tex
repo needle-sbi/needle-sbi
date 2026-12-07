@@ -1,0 +1,157 @@
+\section{Robustness: what is verified and what is not}
+\label{sec:limits}
+
+The aim is a pseudo-model that can be built from \emph{any} run the orchestrator completes. This
+section states how far that aim is met.
+
+\subsection{What is verified}
+
+\begin{center}\small
+\begin{tabular}{@{}p{0.45\linewidth}p{0.49\linewidth}@{}}
+\toprule
+Property & Evidence \\
+\midrule
+Agreement with the reference implementation for \code{mean}, \code{sum} and \code{best} at each of
+the three levels & Unit tests on synthetic runs with two systematics, two members and two folds \\
+Ragged runs and custom aggregation callables & Unit tests against the reference \\
+All execution modes give the same output & Unit tests; largest difference $4\times10^{-8}$ over
+the benchmark grids on P100 and V100 \\
+Networks with several inputs; networks with differing buffers; networks \code{torch.vmap} cannot
+handle & Unit tests \\
+Sharding over devices keeps member order and runs without gradients in worker threads & Unit
+tests with several CPU devices; identical outputs with two shards on one P100; four V100 cards
+in the benchmark \\
+A run directory that was moved is still loadable & Unit test; the trial run of the walk-through
+was trained on the NAF and loaded on a laptop \\
+A run trained by the orchestrator end to end & Slow test with the b2luigi back end; the
+walk-through with \NNetworks{} networks \\
+SWAG moments, samples and their covariance; the callback and its learning-rate hold & Unit tests
+against snapshots with known statistics and a short Lightning training \\
+Weight samples: layout, reproducibility per seed, agreement of the execution methods, the
+within and between decomposition & Unit tests on synthetic runs; \code{model.uncertainty} agrees
+with an independent computation to $10^{-7}$ in the walk-through \\
+Runs written before the uncertainty setting existed still load & Unit test; the
+\NNetworks{}-network run \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The test suite has 271 tests in the default selection, of which 64 cover the graph reader, the
+pseudo-model, the ratio classifier and the uncertainty module.
+
+\subsection{Known limitations}
+
+\begin{description}[leftmargin=1.5em, style=nextline]
+\item[Every leaf network receives the same inputs.]
+  Estimators that take different features cannot be evaluated in one call. Select them separately
+  with \code{estimator=} and call each with its own inputs.
+
+\item[Leaf networks must return a tensor.]
+  Networks returning tuples or dictionaries are not supported, and within an estimator all leaves
+  must return the same shape.
+
+\item[Upstream estimators are not shared.]
+  An estimator that requires another one is rebuilt with the upstream checkpoints, as in training,
+  but what the model does with them is its own code. Upstream networks are not grouped or
+  vectorised with the rest.
+
+\item[The uncertainty is a lower bound.]
+  \code{model.uncertainty} reports the spread of the networks of a run. An error that all of them
+  share, from the architecture, the training length or the training sample, is invisible to it. In
+  the worked example it covers the error only partly (\cref{sec:walkuncertainty}).
+
+\item[The width of the SWAG posterior is a choice.]
+  It follows the learning rate held during recording and the scale it is sampled with. Neither is
+  determined by the method, and \needle{} does not calibrate them.
+
+\item[SWAG and batch normalisation.]
+  A network with batch normalisation needs its running statistics recomputed for every sampled set
+  of weights. This is not done; the pseudo-model warns when it samples such a network.
+
+\item[SWAG was run with Adam.]
+  The method was formulated for stochastic gradient descent with momentum. The worked example
+  trains with Adam, whose per-weight step sizes change what the path of the optimiser means. The
+  results are reported as measured.
+
+\item[\code{return\_std} returns only the outermost spread.]
+  It does not propagate the spread of inner levels, and for a run with a single systematic
+  variation it returns zero. Use \code{uncertainty} instead.
+
+\item[The number of devices is fixed by the caller.]
+  The automatic mode chooses between serial and vectorised execution per batch size, but not how
+  many devices to use. With \code{devices=N} small workloads become slower
+  (\cref{tab:v100}). Devices are assumed to be equal.
+
+\item[The first call of each batch-size range is slow.]
+  The automatic mode calibrates on it. Timing noise can occasionally select the slower method;
+  the benchmark bounds the cost of that at 17\,\%.
+
+\item[Checkpoints are trusted input.]
+  Checkpoints are read with \code{torch.load(..., weights\_only=False)}, which can execute code.
+  Load only runs you produced or trust.
+
+\item[Snapshot keys with special characters.]
+  Estimator and systematic names containing characters that URL encoding alters, such as \code{+},
+  are not handled consistently between writer and reader. Two tests for this exist and are marked
+  as not yet implemented.
+\end{description}
+
+\subsection{Findings in the orchestrator made while building the example}
+
+Six issues outside the pseudo-model surfaced during this work. Three were fixed, two because they
+invalidate results and one because SWAG depends on it; the others are recorded here.
+
+\begin{description}[leftmargin=1.5em, style=nextline]
+\item[Ensemble members were identical networks (fixed).]
+  No training was seeded. Local workers are forked from one parent process and inherit its random
+  state, so every ensemble member of a fold received the same initialisation, saw the same batches
+  and trained into a bit-identical network. The first 100 $\times$ 10 run of the walk-through
+  therefore contained 10 distinct networks, each 100 times, which showed up as a validation loss
+  that was the same to all digits across members. Each training is now seeded from its estimator,
+  systematic, ensemble and fold (\code{training\_seed}), which is reproducible and distinct per
+  training; the walk-through was retrained. Any earlier ensemble trained with local workers should
+  be regarded as a single network per fold.
+
+\item[Validation never ran in $k$-fold trainings (fixed).]
+  The padded datasets reported the length of the whole dataset for a $k$-fold split. Lightning
+  schedules validation from the length of the training loader, so with more than one fold the
+  epoch ended before validation was triggered. No validation loss was logged, a
+  \code{ModelCheckpoint} monitoring it recorded no score, and the \code{best} aggregation had no
+  metric to use. The datasets now report the size of their split
+  (\code{KFold.n\_events}); a test trains with folds and asserts that the validation loss is logged.
+
+\item[The feature scaler has no effect.]
+  \code{MinMaxScaler.apply}, called by \code{PaddedDataModule}, computes the scaled columns but
+  returns the array unchanged, so networks are trained on raw features. This is harmless today, and
+  it is the reason raw inputs can be passed to the pseudo-model. If the scaler is repaired, its
+  constants must be stored with the model, otherwise inference will see differently scaled
+  inputs than training. \code{RatioClassifier} avoids the problem by storing its own standardisation
+  in the checkpoint.
+
+\item[Per-task overhead dominates short trainings.]
+  In the walk-through a training takes about two minutes on its own, but about
+  \TaskMinutes{} minutes inside the orchestrator with \TrainWorkers{} concurrent workers. A profile of one task
+  attributes roughly 28\,s to MLflow inferring the Python requirements of the logged model; most of
+  the remainder is the per-event Python iteration of the dataset, which also bounds the training
+  speed itself. For thousands of small networks this overhead, not the training, sets the
+  duration of a run. In the 1000-network run MLflow's requirement inference also failed
+  with a warning for a handful of tasks; the checkpoints were unaffected.
+
+\item[The event order was the same in every epoch (fixed).]
+  The padded datasets created their shuffling generator from a fixed seed at the start of every
+  pass, so each epoch saw the events in the same order. SWAG relies on the noise of the optimiser,
+  so this was repaired with it: the generator is now seeded with the fixed seed and the number of
+  the pass. The order still does not differ between the trainings of a run. The
+  \NNetworks{}-network run of the walk-through was trained before this change.
+
+\item[The checkpoint is the last state, not the best.]
+  \code{TrainingTask} saves the model as it is after the final epoch. A \code{ModelCheckpoint}
+  records the best validation score, which the \code{best} aggregation then compares, but the
+  weights that are loaded are those of the last epoch.
+\end{description}
+
+\subsection{Environment notes}
+
+The locked PyTorch build (2.10.0 with CUDA 12.8) does not support the Tesla P100; the measurements
+on that card used the CUDA 12.6 build of the same version. Static type checking with mypy was not
+run on the new modules.

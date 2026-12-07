@@ -1,0 +1,271 @@
+\section{Object reference}
+\label{sec:reference}
+
+This section documents the public objects involved in inference. Signatures are given as they
+appear in the code; defaults are shown. Objects whose name begins with an underscore are internal
+and are described only where they explain the behaviour of a public one.
+
+\subsection{\code{needle.api.pseudo\_model}}
+
+\begin{apiobject}{function}{load(results\_path, estimator=None, device=None, execution="auto",\\
+\hspace*{2.6em}root=None, chunk\_size=None, devices=None, samples=None, scale=None,\\
+\hspace*{2.6em}seed=0) -> PseudoModel}
+Load a finished run as a single model. This is the recommended entry point; it forwards its
+arguments to \code{PseudoModel}.
+\end{apiobject}
+
+\begin{apiobject}{class \textperiodcentered\ subclass of \code{torch.nn.Module}}{PseudoModel(results\_path, estimators=None, device=None, execution="auto",\\
+\hspace*{6.2em}root=None, chunk\_size=None, snapshot\_file="dag\_snapshot.json",\\
+\hspace*{6.2em}devices=None, samples=None, scale=None, seed=0)}
+Every trained network of a run behind a single call.
+\begin{apiargs}
+\item[results\_path] Results directory of a finished \code{MainTask} run.
+\item[estimators] Name or list of names of the estimators to return. Default: the estimators no
+  other estimator requires (\code{DAG.sinks}).
+\item[device] Device of the weights; inputs are moved to it. Default: the current accelerator, or
+  the CPU.
+\item[execution] \code{"auto"}, \code{"vectorized"} or \code{"sequential"}; see \cref{sec:methods}.
+  \code{"vectorized"} raises if a network cannot be vectorised, \code{"auto"} falls back.
+\item[root] Aggregation method combining several returned estimators into one tensor. Without it
+  several estimators are returned as a dictionary.
+\item[chunk\_size] Largest number of members vectorised in one call. \code{"auto"} lowers it further
+  if the free device memory requires.
+\item[devices] Spread every group over several devices: a number of accelerators, counted from
+  \code{device}, or an explicit list whose first entry receives the inputs and returns the outputs.
+\item[samples] Weight samples drawn per trained network, for a run trained with an uncertainty
+  method (\cref{sec:uncertainty}). Default: the number in the configuration. 0 evaluates the trained
+  weights only.
+\item[scale] Multiplies the covariance the weight samples are drawn with. Default: the value in
+  the configuration.
+\item[seed] Seed of the weight samples. The same seed gives the same model.
+\end{apiargs}
+\end{apiobject}
+
+\subsubsection*{Methods and properties of \code{PseudoModel}}
+
+\begin{apiobject}{method}{forward(*args, return\_std=False, systematics=None, **kwargs)}
+Evaluate every network and aggregate. Positional and other keyword arguments are passed unchanged
+to every leaf network, so a network whose \code{forward} takes several inputs is called as
+\code{model(x, other)}. Returns one tensor for a single estimator or when \code{root} is set, and a
+\code{\{estimator: tensor\}} dictionary otherwise. With \code{return\_std=True} it returns the pair
+\code{(output, std)}, where \code{std} is the spread between the siblings of the outermost
+aggregation. \code{systematics} restricts the aggregation to the named systematic variations.
+The call runs without gradients.
+\end{apiobject}
+
+\begin{apiobject}{method}{members(*args, systematics=None, **kwargs)}
+The un-aggregated outputs of every leaf network: a tensor of shape $[S, E, F, B, \dots]$ for a
+rectangular estimator and $[\text{leaf}, B, \dots]$, in \code{EstimatorNode.leaves} order,
+otherwise. Use it to inspect the spread between ensemble members or folds. With weight samples a
+sample axis follows the fold axis: $[S, E, F, M, B, \dots]$.
+\end{apiobject}
+
+\begin{apiobject}{method}{uncertainty(*args, transform=None, systematics=None, **kwargs) -> Uncertainty}
+The output of the run with its uncertainty from the spread of the networks,
+\cref{eq:totalvariance}. Returns the named tuple \code{Uncertainty(mean, std, within, between)},
+each of the shape of one network's output: the average over all networks and weight samples, the
+total uncertainty, the spread of the weight samples around their network, and the spread between
+the trained networks. \code{transform} is applied to the output of every network before any
+statistics are taken, for example \code{needle.log\_density\_ratio}. For a run without weight
+samples \code{within} is zero. Several estimators give a dictionary of such tuples.
+\end{apiobject}
+
+\begin{apiobject}{method}{density\_ratio(*args, prior\_ratio=1.0, eps=1e-7, **kwargs)}
+For a run whose networks are classifiers returning $s(x)\in(0,1)$: evaluate the pseudo-model and
+apply the ratio trick, $r(x) = s(x) / (1 - s(x))$. See \code{needle.api.ratio.density\_ratio}.
+\end{apiobject}
+
+\begin{apiobject}{property}{plan -> str}
+A readable description of the execution plan: the groups with their size, architecture and chosen
+method, and for each estimator its shape, groups and aggregation methods. Example:
+\end{apiobject}
+\begin{lstlisting}
+PseudoModel(/.../runs/three_body_ratio) on cuda:0, execution='auto'
+  group 0: 1000 x RatioClassifier (13,377 parameters each) via auto (batch 65536-131071: vmap)
+  estimator 'ratio': 1000 models [systematics x ensembles x folds = 1x100x10] in group(s) [0];
+    folds: mean, ensembles: mean, systematics: mean
+\end{lstlisting}
+
+\begin{apiobject}{properties}{device -> torch.device \qquad estimators -> list[str] \qquad dag -> DAG}
+The device of the weights, the names of the returned estimators, and the graph the model was
+compiled from.
+\end{apiobject}
+
+\begin{apiobject}{method}{\_\_getitem\_\_(estimator) -> PseudoModel}
+\code{model["name"]} is a view that returns only that estimator. It shares the weights of the
+model it was taken from.
+\end{apiobject}
+
+\begin{apiobject}{inherited behaviour}{to(device) \qquad train(mode) \qquad eval()}
+\code{to} moves the stacked weights and gathers a multi-device model onto one device.
+\code{train} never activates training behaviour: the leaf networks always stay in evaluation
+mode and their parameters do not require gradients.
+\end{apiobject}
+
+\paragraph{Internal classes.}
+\code{\_Group} holds one template network and the stacked weights of its members, and implements
+the serial and the vectorised method and the calibration between them. \code{\_ShardedGroup} holds
+one \code{\_Group} per device and implements the parallel method. \code{\_fingerprint(model)}
+returns the tuple two networks must share to be grouped.
+
+\subsection{\code{needle.ml.uncertainty}}
+
+\begin{apiobject}{abstract class}{WeightPosterior}
+A distribution over the parameters of one network, addressed by name as in
+\code{named\_parameters}. A method implements \code{mean()}, \code{sample(generator=None,
+scale=1.0)}, both returning \code{\{name: tensor\}}, \code{state\_dict()} with
+\code{from\_state\_dict(state)}, and \code{subset(prefix)}, which maps the names of a
+\code{LightningModule} onto the network it wraps.
+\end{apiobject}
+
+\begin{apiobject}{abstract class \textperiodcentered\ subclass of \code{lightning.Callback}}{UncertaintyCallback}
+A training callback that builds a \code{WeightPosterior}, exposed as its \code{posterior} property,
+and stores it in every checkpoint under the key \code{"uncertainty"} as
+\code{\{"method": name, "state": state\_dict\}}.
+\end{apiobject}
+
+\begin{apiobject}{class \textperiodcentered\ subclass of \code{WeightPosterior}}{SWAGPosterior(rank=20)}
+The SWAG statistics of one network (\cref{sec:uncertainty}). \code{update(module)} records the
+current trainable parameters of a module, or a \code{\{name: tensor\}} mapping, as one more
+snapshot. \code{variance()} returns the variance per weight. \code{sample(generator=None,
+scale=0.5)} draws one set of weights; with fewer than two snapshots it returns the mean.
+\code{n\_snapshots} counts the recorded snapshots.
+\end{apiobject}
+
+\begin{apiobject}{class \textperiodcentered\ subclass of \code{UncertaintyCallback}}{SWAG(start\_epoch=0.75, rank=20, lr=None)}
+Records a snapshot at the end of every epoch from \code{start\_epoch} on and, if \code{lr} is
+given, holds the learning rate of every optimiser at that value from then on.
+\end{apiobject}
+
+\begin{apiobject}{functions}{build\_callback(uncertainty) \qquad posterior\_from\_checkpoint(checkpoint) \qquad register(name, callback, posterior)}
+\code{build\_callback} returns the training callback for an \code{UncertaintyConfig}, or
+\code{None} if no method is set; the training task calls it. \code{posterior\_from\_checkpoint}
+returns the posterior stored in a loaded Lightning checkpoint, or \code{None}.
+\code{register} adds a method to the dictionary \code{METHODS}, after which its name is valid for
+\code{uncertainty.method} in the configuration.
+\end{apiobject}
+
+\begin{apiobject}{dataclass \textperiodcentered\ \code{needle.utils.config\_schema}}{UncertaintyConfig(method=None, samples=20, scale=0.5, options=\{\})}
+The \code{uncertainty} entry of \code{expands.ensembles}. \code{method} names a registered method
+or is \code{None}; \code{options} are passed to its training callback; \code{samples} and
+\code{scale} are the defaults \code{needle.load} uses.
+\end{apiobject}
+
+\subsection{\code{needle.api.graph}}
+
+\begin{apiobject}{function}{read\_dag(results\_path, snapshot\_file="dag\_snapshot.json") -> DAG}
+Read the snapshot and the configuration of a finished run into a \code{DAG}. Nothing is loaded
+onto a device. Raises \code{FileNotFoundError} if the snapshot is missing and \code{KeyError} if
+it names an estimator the configuration does not define.
+\end{apiobject}
+
+\begin{apiobject}{dataclass}{DAG(results\_path, config, estimators)}
+A finished run.
+\begin{apiargs}
+\item[results\_path] The resolved results directory.
+\item[config] The run's \code{MainConfig}.
+\item[estimators] \code{dict[str, EstimatorNode]} in dependency order, upstream first.
+\item[sinks] (property) Estimators no other estimator requires.
+\item[leaves] (property) Every leaf of the run.
+\item[input\_models(name)] The \code{\{key: checkpoint\}} map of all leaves upstream of
+  \code{name}, as passed to the model during training.
+\end{apiargs}
+\end{apiobject}
+
+\begin{apiobject}{dataclass}{EstimatorNode(name, config, leaves, requires)}
+All leaves of one estimator and how they aggregate.
+\begin{apiargs}
+\item[leaves] \code{list[Leaf]} ordered by systematic, ensemble, fold.
+\item[requires] Names of the upstream estimators present in the run.
+\item[systematics] (property) Systematic names, in order.
+\item[shape] (property) $(S, E, F)$ if rectangular, else \code{None}.
+\item[fold\_aggregation, ensemble\_aggregation, systematic\_aggregation] (properties) The
+  \code{AggregationSpec} of each level.
+\end{apiargs}
+\end{apiobject}
+
+\begin{apiobject}{frozen dataclass}{Leaf(estimator, systematic, ensemble, fold, checkpoint)}
+One trained network. \code{Leaf.key} reproduces its key in the snapshot.
+\end{apiobject}
+
+\subsection{\code{needle.api.aggregation}}
+
+\begin{apiobject}{function}{aggregate\_siblings(outputs, method="mean", metrics=None, **kwargs)\\
+\hspace*{2.6em}-> tuple[Tensor, Tensor]}
+Combine a list of sibling predictions into \code{(aggregate, std)}. \code{method} is \code{"mean"},
+\code{"sum"}, \code{"best"} or the dotted import path of a callable matching \code{Aggregator}.
+\code{metrics} holds one value per sibling and is required by \code{"best"}.
+\end{apiobject}
+
+\begin{apiobject}{protocol}{Aggregator.\_\_call\_\_(outputs, metrics=None, **kwargs) -> tuple[Tensor, Tensor]}
+The signature a custom aggregation callable must have. It is named in the configuration:
+\end{apiobject}
+\begin{lstlisting}[language=yaml]
+expands:
+  folds:
+    num: 5
+    aggregation: {method: my_package.aggregators.trimmed_mean, metric_key: val_loss}
+\end{lstlisting}
+
+\subsection{\code{needle.api.ratio}}
+
+\begin{apiobject}{function}{density\_ratio(score, prior\_ratio=1.0, eps=1e-7) -> Tensor}
+The ratio trick, $r = \rho\, s / (1 - s)$, for classifier outputs $s\in(0,1)$. \code{prior\_ratio}
+is $\rho = N_0/N_1$, the ratio of the training sample sizes, and is 1 for balanced classes. Scores
+are clamped to $[\varepsilon, 1-\varepsilon]$, which bounds the ratio.
+\end{apiobject}
+
+\begin{apiobject}{function}{log\_density\_ratio(score, prior\_ratio=1.0, eps=1e-7) -> Tensor}
+$\log r(x)$.
+\end{apiobject}
+
+\subsection{\code{needle.ml.lightning.models.ratio\_classifier}}
+
+\begin{apiobject}{class \textperiodcentered\ subclass of \code{torch.nn.Module}}{RatioClassifier(num\_features, hidden\_dim=64, n\_hidden=3)}
+A fully connected classifier that returns $s(x)$, the probability that $x$ was drawn from $y=1$.
+Inputs are standardised with a mean and standard deviation stored as buffers, so a checkpoint
+contains everything needed to evaluate the network on raw inputs.
+\begin{apiargs}
+\item[forward(x)] $s(x)$, shape $[B, 1]$. \code{x} is $[B, \text{features}]$ or any shape that
+  flattens to it.
+\item[logits(x)] The output before the sigmoid, which equals $\log r(x)$.
+\item[fit\_standardisation(x)] Set the stored mean and standard deviation from a batch.
+\end{apiargs}
+\end{apiobject}
+
+\begin{apiobject}{class \textperiodcentered\ subclass of \code{lightning.LightningModule}}{RatioClassifierModule(dataset\_config, hidden\_dim=64, n\_hidden=3,\\
+\hspace*{10.9em}lr=1e-3, weight\_decay=0.0)}
+Trains a \code{RatioClassifier} with binary cross-entropy and Adam. The number of inputs is the
+number of \code{features\_columns} of the dataset. The label column holds 0 for the reference
+hypothesis and 1 for the other. The standardisation is fitted on the first training batch.
+\code{train\_loss} and \code{val\_loss} are logged; a \code{ModelCheckpoint} monitoring
+\code{val\_loss} makes the \code{best} aggregation available.
+\end{apiobject}
+
+\subsection{\code{needle.api.eval} (reference implementation)}
+
+\begin{apiobject}{class \textperiodcentered\ subclass of \code{torch.nn.Module}}{Estimator(results\_path, estimator, device=None, execution="sequential",\\
+\hspace*{5.6em}num\_workers=4, n\_gpus=1)}
+The combined model of \emph{one} estimator, aggregated by walking the tree. \code{forward(x)}
+returns \code{(mean, std)}. Its execution modes are \code{"sequential"}, \code{"parallel"} (a
+thread pool) and \code{"vectorized"}. The pseudo-model is tested against it.
+\end{apiobject}
+
+\begin{apiobject}{function}{load\_leaf\_model(model\_config, dataset\_config, ckpt\_path, device, input\_models=None)\\
+\hspace*{2.6em}-> tuple[nn.Module, dict[str, float]]}
+Load one checkpoint into a frozen network in evaluation mode, together with the scores its
+training recorded. Shared by \code{Estimator} and \code{PseudoModel}.
+\end{apiobject}
+
+\subsection{\code{needle.api.run} and \code{needle.api.config}}
+
+\begin{apiobject}{function}{run(task="MainTask", *, backend="b2luigi", config\_file="conf/config.yaml",\\
+\hspace*{2.3em}results\_path="runs", batch\_system="local", workers=1, params=None) -> RunResult}
+Submit a task by class name. \code{backend="b2luigi"} runs in the calling process;
+\code{backend="law"} shells out to \code{law run}. \code{params} carries extra task parameters, for
+example \code{\{"hydra\_overrides": "a.b=1 c.d=2"\}}. The returned object is truthy on success.
+\end{apiobject}
+
+\begin{apiobject}{function}{load\_config(config\_file="conf/config.yaml", overrides=None) -> MainConfig}
+Load and resolve a Hydra configuration without an orchestrator.
+\end{apiobject}

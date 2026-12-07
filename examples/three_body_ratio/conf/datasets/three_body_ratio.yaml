@@ -1,0 +1,20 @@
+# Written by to_parquet.py. Override `paths` with the absolute location of the training file.
+paths: data/three_body_ratio_train.parquet
+format: parquet
+features_columns:
+  - particle_1.E
+  - particle_1.px
+  - particle_1.py
+  - particle_1.pz
+  - particle_2.E
+  - particle_2.px
+  - particle_2.py
+  - particle_2.pz
+  - particle_3.E
+  - particle_3.px
+  - particle_3.py
+  - particle_3.pz
+labels_columns: ['label']
+max_number_events: -1
+dak_reader_kwargs:
+  split_row_groups: true
