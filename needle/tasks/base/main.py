@@ -9,6 +9,7 @@ import luigi
 from omegaconf import OmegaConf
 
 from needle.tasks.base.estimator import BaseEstimatorTask
+from needle.tasks.base.training import init_mlflow_file_store
 from needle.tasks.mixins.hydra import HydraParamsMixin
 from needle.utils.config_utils import compare_configs, initialize_hydra_config
 from needle.utils.logging import ColorFormatter, LogOnce
@@ -105,6 +106,8 @@ class BaseMainTask(HydraParamsMixin, luigi.Task):
 
     def requires(self) -> List[Any]:
         os.makedirs(self.abs_results_path, exist_ok=True)
+        if self.config.mlflow_logging:
+            init_mlflow_file_store(self.abs_results_path)
         cache_config_filepath = Path(os.path.join(self.abs_results_path, "config.yaml"))
         self.config._resolved = True
 

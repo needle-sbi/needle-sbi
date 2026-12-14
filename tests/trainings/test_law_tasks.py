@@ -475,6 +475,29 @@ class TestLawMainTask:
         actual_names = {d.estimator for d in main.requires()}
         assert actual_names == expected_names
 
+    def test_requires_initialises_mlflow_store(
+        self, config_factory: MainConfigFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression for #34: the store must exist before parallel TrainingTasks open it."""
+        monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+        config_file = _write_config(config_factory(), tmp_path)
+        results_path = tmp_path / "runs" / "new_run"
+
+        MainTask(config_file=config_file, results_path=str(results_path)).requires()
+
+        assert (results_path / "metrics" / "0" / "meta.yaml").is_file()
+
+    def test_requires_skips_mlflow_store_when_logging_disabled(
+        self, config_factory: MainConfigFactory, tmp_path: Path
+    ) -> None:
+        config_file = _write_config(config_factory(["mlflow_logging=false"]), tmp_path)
+        results_path = tmp_path / "runs" / "new_run"
+
+        MainTask(config_file=config_file, results_path=str(results_path)).requires()
+
+        assert results_path.is_dir()
+        assert not (results_path / "metrics").exists()
+
 
 # ---------------------------------------------------------------------------
 # DownstreamTask branching
