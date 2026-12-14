@@ -3,15 +3,24 @@ From: needle-base.sif
 
 %post
     chmod +x /workspace/setup.sh
+    # install the needle package into the environment built by base.def, without touching the locked versions
+    cd /workspace
+    UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --frozen
     mkdir -p /tmp/law
     mkdir -p /var/tmp/needle
 
 %files
+    pyproject.toml /workspace/pyproject.toml
+    uv.lock /workspace/uv.lock
+    README.md /workspace/README.md
+    LICENSE /workspace/LICENSE
     setup.sh /workspace/setup.sh
-    config.yaml /workspace/config.yaml
-    law_tasks /workspace/law_tasks
-    needle /workspace/needle
     law.cfg /workspace/law.cfg
+    settings.json /workspace/settings.json
+    tasks.py /workspace/tasks.py
+    conf /workspace/conf
+    needle /workspace/needle
+    tests /workspace/tests
 
 %runscript
     #!/bin/bash

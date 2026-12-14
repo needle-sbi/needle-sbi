@@ -166,7 +166,7 @@ def compute_signal_fraction(
         tqdm.write(
             tabulate(
                 [
-                    [f"f_s", f_s_hat],
+                    ["f_s", f_s_hat],
                     ["nu1", nu1_hat],
                     ["nu2", nu2_hat],
                 ],

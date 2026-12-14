@@ -33,14 +33,18 @@ repos:
     rev: 7.0.0
     hooks:
       - id: flake8
-        additional_dependencies: [flake8-docstrings, flake8-bugbear, flake8-print]
-        stages: [manual]
+        stages: [pre-commit, pre-push]
 
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.8.0
+  # mypy needs the project's dependencies (luigi plugin, torch, ...), so it runs from the uv environment
+  # instead of an isolated pre-commit one. Manual stage: `pre-commit run mypy --hook-stage manual --all-files`.
+  - repo: local
     hooks:
       - id: mypy
-        additional_dependencies: [types-PyYAML, types-requests]
+        name: mypy
+        language: system
+        entry: uv run mypy
+        pass_filenames: false
+        types: [python]
         stages: [manual]
 
   - repo: local

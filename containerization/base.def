@@ -1,17 +1,24 @@
 Bootstrap: docker
 From: python:3.12-slim
 
+# Third-party dependencies, installed from uv.lock so the container matches the tested environment.
+# The needle package itself is added on top in needle.def.
+
+%files
+    pyproject.toml /workspace/pyproject.toml
+    uv.lock /workspace/uv.lock
+
 %post
     apt-get update
     apt-get install -y --no-install-recommends git
     rm -rf /var/lib/apt/lists/*
 
-%files
-    pyproject.toml /workspace/pyproject.toml
-
-%post
-    pip install --no-cache-dir /workspace
+    pip install --no-cache-dir uv
+    cd /workspace
+    UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --frozen --no-install-project
 
 %environment
     export LC_ALL=C.UTF-8
     export LANG=C.UTF-8
+    export UV_PROJECT_ENVIRONMENT=/opt/venv
+    export PATH=/opt/venv/bin:$PATH

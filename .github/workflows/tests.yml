@@ -41,3 +41,23 @@ jobs:
 
       - name: Run pre-commit
         run: uv run pre-commit run --all-files
+
+  mypy:
+    runs-on: ubuntu-latest
+    # Non-blocking until the existing type errors are cleaned up; the results are still visible in the log.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        run: uv sync --group dev
+
+      - name: Run mypy
+        run: uv run mypy needle
