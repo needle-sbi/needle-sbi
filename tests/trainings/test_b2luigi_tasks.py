@@ -380,7 +380,7 @@ class TestB2LuiMainTask:
 
         MainTask(config_file=config_file, results_path=str(results_path)).requires()
 
-        assert (results_path / "metrics" / "0" / "meta.yaml").is_file()
+        assert (results_path / "metrics" / "mlflow.db").is_file()
 
     def test_requires_skips_mlflow_store_when_logging_disabled(
         self, config_factory: MainConfigFactory, tmp_path: Path

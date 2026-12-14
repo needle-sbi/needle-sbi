@@ -308,3 +308,44 @@ base estimator. The `*_override` fields are populated during Step 1 resolution.
 
 Notice that the `Trainer` is instantiated with plain `hydra.utils.instantiate` (not the wrapper)
 because there are no additional optional arguments for the Trainer.
+
+### MLflow tracking
+
+With `mlflow_logging: true` (the default), every `TrainingTask` logs its metrics, its model and
+its checkpoint to MLflow. Each study, meaning each `results_path`, gets **one** experiment, named
+by the absolute `results_path`. Every training is one run in that experiment, told apart by tags:
+
+| Run | Tags | Run name |
+|---|---|---|
+| DAG training (`MainTask` and below) | `est`, `syst`, `ens`, `fold` | `est=<est>&syst=<syst>&ens=<ens>&fold=<fold>` |
+| Single training (`single=True`, `needle.api.train_single`) | `est`, `mode=single` | `est=<est>&mode=single` |
+
+By default the runs go to a SQLite store inside the study:
+
+```
+<results_path>/metrics/
+├── mlflow.db        # tracking database: experiment, runs, params, metrics, tags
+├── mlflow.db.lock   # file lock guarding creation of the database and experiment
+├── artifacts/       # logged models and final checkpoints (MLflow artifacts)
+└── <experiment_id>/<run_id>/checkpoints/   # Lightning's ModelCheckpoint files during training
+```
+
+Browse it with
+
+```bash
+mlflow ui --backend-store-uri sqlite:///<results_path>/metrics/mlflow.db
+```
+
+and filter runs with, for example, `tags.fold = '0' and tags.syst = 'nominal'`.
+
+`MainTask` creates the database and the experiment once before it schedules any training, and each
+`TrainingTask` checks again under the file lock. Workers that start at the same time therefore never
+race on creating the store.
+
+If `MLFLOW_TRACKING_URI` is set, it takes precedence: runs go to that server or database instead,
+still in one experiment per study. On a remote server, artifacts are stored where the server says.
+
+::: {note}
+SQLite needs working file locks. If `results_path` is on a network file system whose locking is
+unreliable, set `MLFLOW_TRACKING_URI` to an MLflow tracking server instead.
+:::
