@@ -1,6 +1,5 @@
 from functools import cache
 from pathlib import Path
-from typing import List
 
 import luigi
 
@@ -11,6 +10,16 @@ from needle.utils.logging import ColorFormatter
 _DEFAULT_CONFIG = str(Path.cwd() / "conf" / "config.yaml")
 
 logger = ColorFormatter.get_logger("dag")
+
+
+def load_main_config(config_file: str, hydra_overrides: str = "") -> MainConfig:
+    """Resolve the ``MainConfig`` from a Hydra config file and space-separated ``key=value`` overrides."""
+    config_path = Path(str(config_file)).resolve()
+    return initialize_hydra_config(
+        config_dir=str(config_path.parent),
+        config_name=str(config_path.stem),
+        overrides=hydra_overrides.split() if hydra_overrides else [],
+    )
 
 
 class HydraParamsMixin:
@@ -40,17 +49,10 @@ class HydraParamsMixin:
     @property
     def config(self) -> MainConfig:
         """Load and cache the Hydra configuration from file."""
-        overrides: List[str] = self.hydra_overrides.split() if self.hydra_overrides else []
-
         if hasattr(self, "_config"):
             return self._config
 
-        config_file = Path(str(self.config_file)).resolve()
-        self._config = initialize_hydra_config(
-            config_dir=str(config_file.parent),
-            config_name=str(config_file.stem),
-            overrides=overrides,
-        )
+        self._config = load_main_config(self.config_file, self.hydra_overrides)
         return self._config
 
     @config.setter

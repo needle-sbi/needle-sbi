@@ -8,3 +8,4 @@ Task Mixins provide reusable functionality for all tasks.
 
    HydraMixin
    CollectOutputMixin
+   DownstreamListingMixin

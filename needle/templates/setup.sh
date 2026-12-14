@@ -31,15 +31,35 @@ if ! command -v law &> /dev/null; then
     fi
 fi
 
+# Resolve script directory (bash/zsh compatible)
+_NEEDLE_THIS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-${(%):-%x}}")" && pwd)"
+
 # Guard: already sourced
 if [[ -n "$NEEDLE_ENV_ACTIVE" ]]; then
-    echo -e "${_NEEDLE_GREEN}$ENV_NAME environment is already active.${_NEEDLE_NC}"
-    unset _NEEDLE_RED _NEEDLE_GREEN _NEEDLE_ORANGE _NEEDLE_NC
-    return 0
+    if [[ "$SCRIPT_DIR" == "$_NEEDLE_THIS_DIR" ]]; then
+        echo -e "${_NEEDLE_GREEN}$ENV_NAME environment is already active for $_NEEDLE_THIS_DIR.${_NEEDLE_NC}"
+        unset _NEEDLE_RED _NEEDLE_GREEN _NEEDLE_ORANGE _NEEDLE_NC _NEEDLE_THIS_DIR
+        return 0
+    fi
+    # Active for another project (e.g. another worktree or clone): switch over. Otherwise PYTHONPATH,
+    # LAW_HOME and LAW_CONFIG_FILE keep pointing there, and law imports the other checkout's code.
+    echo -e "${_NEEDLE_ORANGE}$ENV_NAME environment was active for ${SCRIPT_DIR:-another project}, switching to $_NEEDLE_THIS_DIR.${_NEEDLE_NC}"
+    if declare -f _deactivate &> /dev/null; then
+        _deactivate > /dev/null
+    else
+        # Environment inherited without the _deactivate function (e.g. in a subshell): restore by hand
+        if [[ -n "$_OLD_PYTHONPATH" ]]; then
+            export PYTHONPATH="$_OLD_PYTHONPATH"
+        else
+            unset PYTHONPATH
+        fi
+        [[ -n "${_OLD_PS1+x}" ]] && export PS1="$_OLD_PS1"
+        unset NEEDLE_ENV_ACTIVE SCRIPT_DIR LAW_HOME LAW_CONFIG_FILE _OLD_PYTHONPATH _OLD_PS1
+    fi
 fi
 
-# Resolve script directory (bash/zsh compatible)
-export SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-${(%):-%x}}")" && pwd)"
+export SCRIPT_DIR="$_NEEDLE_THIS_DIR"
+unset _NEEDLE_THIS_DIR
 
 # Save current env so _deactivate can restore it
 export _OLD_PYTHONPATH="${PYTHONPATH:-}"

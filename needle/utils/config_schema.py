@@ -131,6 +131,7 @@ class EstimatorConfig(SerializableDataclass):
 
 @dataclass
 class DownstreamTaskConfig(SerializableDataclass):
+    description: Optional[str] = None  # one-line summary shown by `--print-status`
     requires: Optional[List[str]] = None
     args: Optional[dict[str, Any]] = field(default_factory=dict)
     expands: Optional[dict[str, Any]] = field(default_factory=dict)

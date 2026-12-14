@@ -120,6 +120,7 @@ Add an entry to `downstream_tasks` in your config YAML:
 ```yaml
 downstream_tasks:
   my_analysis:                  # name for this step
+    description: "Fits mu and writes my_results.json"  # optional: shown by --print-status
     requires: ["histogram"]     # optional: wait for these other downstream tasks first
     args:
       _target_: my_package.tasks.my_task.MyAnalysisTask
@@ -132,6 +133,7 @@ number of DownstreamTasks (here just one named `my_analysis`). The valid sub-fie
 
 | Field                   | Python Type                       | Description                       |
 |-------------------------|-----------------------------------|-----------------------------------|
+| `description`           | `Optional[str]`                   | One-line summary shown when listing the downstream tasks (see [Listing the available DownstreamTasks](#listing-downstream-tasks)). Defaults to the first line of the `_target_` class docstring |
 | `requires`              | `Optional[List[str]]`             | Reference other entries by name    |
 | `args`                  | `dict[Any]`                       | Required. Needs at least the `_target_` field as an entry. All the other args are passed to your Task. See [Schema for the `args` entry](#the-args-target-structure) |
 | `expands`               | `Optional[dict[str, list[Any]]]`  | How to duplicate this task. Use a descriptive name for each key and use a list of values to iterate over. If passing more than one key-value, then the cartesian product of those keys are used. See [expands block](./downstream_tasks.md#parameter-expansion) |
@@ -216,6 +218,30 @@ Either way:
 3. `MyAnalysisTask` is instantiated and run.
 
 See [DAG Workflow](task_hierarchy.md) for how the two backends differ.
+
+(listing-downstream-tasks)=
+### Listing the available DownstreamTasks
+
+Because NEEDLE only learns your downstream tasks from the config, they do not appear as nodes in
+law's dependency tree. Instead, `--print-status` on `MainTask` or `DownstreamTask` (law backend)
+draws them as a graph after the usual status tree:
+
+```console
+$ law run MainTask --config-file conf/config.yaml --print-status 0
+...
+DownstreamTask()  run one with `--downstream <name>`, requirements are drawn below
+└── plot               Final result plots (predicted vs. true mu); runs the whole chain, start here for plots
+    └── neyman         Neyman construction for the signal strength mu from the histograms, plus calibration plots
+        └── histogram  Classifier-score histograms (hist.json) over a JES/TES grid; no plots
+```
+
+As in law's own tree, the tasks a task `requires` are drawn below it; a task required by several
+others is drawn in full once and marked `(see above)` afterwards. Each entry shows the `description`
+from the config, falling back to the first line of the `_target_` class docstring. Tasks with an
+`expands` block get a column between the graph and the description that lists the branches, e.g.
+`x(2 num_jets) x(3 num_lep)`. In a terminal, `DownstreamTask` is green and the task names
+are blue (set `NO_COLOR` to disable). Passing an unknown name to `--downstream` fails with the same
+graph.
 
 (parameter-expansion)=
 ## Parameter expansion
