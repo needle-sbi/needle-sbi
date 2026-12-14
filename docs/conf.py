@@ -30,6 +30,7 @@ source_suffix = {
 
 exclude_patterns = [
     "_build",
+    "pseudo_model",  # LaTeX sources of the design document, not Sphinx pages
     "**.ipynb_checkpoints",
     "Thumbs.db",
     ".DS_Store",

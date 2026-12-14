@@ -71,6 +71,7 @@ class Ingestor:
         columns: str | list[str] | None = None,
         reader_kwargs: dict[str, Any] | None = None,
         max_number_events: int = -1,
+        multi_file_row_group_divisions: bool = False,
     ) -> None:
         """
         Read any input file and return an instance of this class.
@@ -83,9 +84,30 @@ class Ingestor:
             reader_kwargs (dict[str, Any]): Additional keyword arguments to pass to the Dask Awkward Array reader.
                 - For 'parquet', these kwargs are passed to `dak.from_parquet`.
                 - For 'root', they are passed to `uproot.dask`.
+            multi_file_row_group_divisions (bool): Opt-in flag (default `False`, preserving prior
+                behavior). When the input spans *multiple* parquet files and `eager_compute_divisions()`
+                still produces invalid divisions (e.g. due to `split_row_groups=True` creating more
+                than one partition per file), setting this to `True` reconstructs divisions from
+                per-row-group metadata across *all* files instead of falling back to one boundary
+                per file (which silently mismatches `npartitions` in that case). See
+                :func:`needle.etl.array.brute_force_row_group_divisions`.
+
+                Currently unreachable in practice: `reader_kwargs={"split_row_groups": True}`
+                combined with more than one input file is rejected outright (see Raises below),
+                so this flag only takes effect once that upstream issue is fixed. Kept implemented
+                so it is ready to use as soon as it is safe to do so.
 
         Returns:
             Ingestor: An self of this class with the data loaded into a Dask Awkward Array.
+
+        Raises:
+            ValueError: If `reader_kwargs` requests `split_row_groups=True` (or a truthy value)
+                together with more than one resolved input file. The installed `dask_awkward`
+                version silently reads *only the first file's row groups* in that combination,
+                discarding the rest without raising -- a data-loss bug, not merely a divisions
+                metadata bug. Read each file individually (with `split_row_groups`) and
+                concatenate, or omit `split_row_groups` for multi-file inputs, until this is fixed
+                upstream.
         """
         paths = [paths] if isinstance(paths, str) else paths
         columns = [columns] if isinstance(columns, str) else columns
@@ -96,6 +118,17 @@ class Ingestor:
 
         format = self._resolve_format(format, self.paths[0])  # type: ignore
         reader_kwargs = reader_kwargs or {}
+        self._multi_file_row_group_divisions = multi_file_row_group_divisions
+
+        if format == "parquet" and reader_kwargs.get("split_row_groups") and len(self.paths) > 1:
+            raise ValueError(
+                "`reader_kwargs={'split_row_groups': True}` combined with multiple input parquet "
+                "files is not supported: the installed dask_awkward version "
+                f"({dak.__version__}) silently reads only the first file's row groups, "
+                "discarding the rest, without raising an error. Read each file individually (with "
+                "split_row_groups) and concatenate the results, or omit split_row_groups for "
+                "multi-file inputs, until this is fixed upstream."
+            )
 
         match format:
             case "parquet":
@@ -218,17 +251,51 @@ class Ingestor:
 
         if not are_divisions_valid(array.divisions):
             resolved_paths = resolve_paths(paths)
+            multi_file_split = len(resolved_paths) > 1 and array.npartitions > len(resolved_paths)
+            reconstructed_at_row_group_level = False
 
             if len(resolved_paths) == 1 and array.npartitions > 1:
                 # A single input file was split into several partitions (e.g. via
                 # `split_row_groups=True`), so `eager_compute_divisions()` cannot rely on
                 # per-file lengths. Reconstruct the per-row-group boundaries directly from the
                 # file's parquet metadata instead.
-                self.array._divisions = brute_force_row_group_divisions(resolved_paths[0])
+                self.array._divisions = brute_force_row_group_divisions(resolved_paths)
+                reconstructed_at_row_group_level = True
                 logger.debug("Found divisions using per-row-group 'brute force' method (pyarrow.parquet)")
+            elif multi_file_split and self._multi_file_row_group_divisions:
+                # Several input files were each split into multiple partitions (e.g. via
+                # `split_row_groups=True` applied to more than one file). Opt-in reconstruction:
+                # concatenate per-row-group boundaries across all files, in file order.
+                self.array._divisions = brute_force_row_group_divisions(resolved_paths)
+                reconstructed_at_row_group_level = True
+                logger.debug(
+                    "Found divisions using per-row-group 'brute force' method across multiple files "
+                    "(pyarrow.parquet)"
+                )
             else:
+                # NOTE: If `multi_file_split` is True but `multi_file_row_group_divisions` is not
+                # enabled, this intentionally preserves the prior (known-mismatched) per-file
+                # fallback behavior for backwards compatibility -- `brute_force_divisions` only
+                # produces one boundary per *file*, which will silently mismatch `npartitions` in
+                # that case. Pass `multi_file_row_group_divisions=True` to `Ingestor.__init__` to
+                # opt into the corrected multi-file reconstruction above instead.
                 self.array._divisions = brute_force_divisions(resolved_paths)
                 logger.debug("Found divisions using per-file 'brute force' method (pyarrow.parquet)")
+
+            # Only validate the two row-group-level reconstruction paths above: they assume one
+            # partition per row group, which does not hold for every `split_row_groups` scheme
+            # (e.g. `split_row_groups=<int>` or blocksize-based splitting). The legacy per-file
+            # fallback is intentionally left unvalidated to preserve prior (known-mismatched)
+            # behavior when `multi_file_row_group_divisions` is left at its default.
+            if reconstructed_at_row_group_level and len(self.array._divisions) - 1 != array.npartitions:
+                raise ValueError(
+                    f"Reconstructed divisions have length {len(self.array._divisions)} "
+                    f"(expected {array.npartitions + 1} for npartitions={array.npartitions}). "
+                    "The per-row-group brute-force fallback could not determine a valid per-partition "
+                    "boundary sequence for this input -- this can happen with splitting schemes other "
+                    "than one-partition-per-row-group (e.g. `split_row_groups=<int>` or blocksize-based "
+                    "splitting)."
+                )
 
     @classmethod
     def _resolve_format(cls: Type[Self], fmt: str, path: str) -> str:

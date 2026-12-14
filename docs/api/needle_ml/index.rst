@@ -6,3 +6,4 @@ ML Library
 
    datasets/index
    lightning/index
+   uncertainty/index

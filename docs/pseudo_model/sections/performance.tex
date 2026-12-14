@@ -1,0 +1,105 @@
+\section{Measured performance}
+\label{sec:performance}
+
+The execution methods were benchmarked with \code{benchmarks/pseudo\_model/}, independently of the
+walk-through. The benchmark writes synthetic runs with random weights, since inference speed does
+not depend on the weight values, and times every method with the input already on the device. The
+grid covers 4 to 100 networks, 19\,000 to 2 million parameters per network (ReLU multilayer
+perceptrons with 16 inputs) and batch sizes of 128, 1024 and 16\,384 events: 162 grid points per
+device. At every point all methods agreed on the output to within $4\times10^{-8}$.
+
+\subsection{One GPU}
+
+\Cref{tab:p100} gives the speed-up of the vectorised method over the serial reference on a Tesla
+P100. Vectorising pays off when there are many networks and the batch is small, and brings nothing
+once a single network saturates the device. The gain also falls with network size: for 100
+networks at 1024 events it is 7.1 for 25\,000-parameter networks and 1.4 for 2-million-parameter
+ones. At 16\,384 events the vectorised method needed up to 12.6\,GB of device memory where the
+serial method needed 0.9\,GB.
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+Networks & 128 events & 1024 events & 16\,384 events \\
+\midrule
+4 & 1.2 & 1.1 & 1.0 \\
+10 & 2.5 & 2.0 & 1.1 \\
+20 & 4.3 & 3.3 & 1.1 \\
+25 & 5.3 & 3.3 & 1.1 \\
+50 & 8.7 & 3.8 & 1.1 \\
+100 & 15.7 & 4.0 & 1.1 \\
+\bottomrule
+\end{tabular}
+\caption{Speed-up of the vectorised pseudo-model over the sequential \code{Estimator} on one Tesla
+P100: median over network sizes. Values above 1 are faster.}
+\label{tab:p100}
+\end{table}
+
+This is why the default is to measure. Over the 486 measurements of the grid, the automatic mode
+was within 10\,\% of the best fixed method in 96\,\% of cases, with a median penalty of 0.5\,\% and
+a worst case of 17\,\%. Its weakness is the largest batch size, where it forgoes a 6--9\,\% gain of
+the vectorised method because that is below the margin it requires in exchange for the memory.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/bench_p100_vs_networks}
+\caption{Time per call against the number of networks on one Tesla P100, for networks with five
+hidden layers. Columns: batch size; rows: network size.}
+\label{fig:benchp100}
+\end{figure}
+
+\subsection{Several GPUs}
+
+\Cref{tab:v100} gives the speed-up of spreading the networks over two and four Tesla V100 cards,
+relative to the automatic mode on one card. The pattern is the mirror image of \cref{tab:p100}:
+for large batches of large networks the scaling is almost linear (3.2 to 3.9 on four cards for
+2-million-parameter networks), and for small workloads the copies and the coordination cost more
+than the work. Each call has a floor of about 2.5\,ms on two cards and 5\,ms on four
+(\cref{fig:benchv100}).
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}rrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{2 GPUs} & \multicolumn{3}{c}{4 GPUs} \\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+Networks & 128 & 1024 & 16\,384 & 128 & 1024 & 16\,384 \\
+\midrule
+4 & 0.81 & 0.82 & 1.28 & 0.59 & 0.60 & 1.54 \\
+10 & 0.54 & 0.55 & 1.60 & 0.33 & 0.32 & 1.69 \\
+20 & 0.54 & 0.61 & 1.85 & 0.27 & 0.30 & 2.52 \\
+25 & 0.54 & 0.70 & 1.81 & 0.27 & 0.33 & 2.64 \\
+50 & 0.54 & 1.17 & 1.92 & 0.28 & 0.57 & 3.31 \\
+100 & 0.55 & 1.40 & 1.92 & 0.27 & 0.96 & 3.63 \\
+\bottomrule
+\end{tabular}
+\caption{Speed-up of the parallel method over one GPU, on Tesla V100 cards, by batch size in
+events: median over network sizes.}
+\label{tab:v100}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/bench_v100_vs_batch}
+\caption{Time per call against batch size on one, two and four Tesla V100 cards, for networks
+with five hidden layers. Columns: number of networks; rows: network size.}
+\label{fig:benchv100}
+\end{figure}
+
+\subsection{Choosing a method}
+
+\begin{center}\small
+\begin{tabular}{@{}p{0.34\linewidth}p{0.58\linewidth}@{}}
+\toprule
+Situation & Recommendation \\
+\midrule
+No special knowledge of the workload & \code{execution="auto"} (the default) \\
+Many small networks, small or medium batches & vectorised; \code{"auto"} selects it \\
+Large batches of large networks, one GPU & serial; \code{"auto"} selects it \\
+Large batches of large networks, several GPUs & \code{devices=N} \\
+Small workloads & one device; adding devices makes them slower \\
+Memory is the constraint & \code{execution="sequential"}, or a small \code{chunk\_size} \\
+\bottomrule
+\end{tabular}
+\end{center}

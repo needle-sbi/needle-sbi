@@ -1,0 +1,10 @@
+estimators:
+  bench:
+    model: mlp
+    datamodule: padded
+    dataset: dummy
+    trainer: default
+    expands:
+      ensembles:
+        num: 1
+      folds: 1

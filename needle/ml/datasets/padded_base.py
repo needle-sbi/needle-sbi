@@ -72,6 +72,17 @@ class PaddedDatasetBase(Dataset, ABC):
         return events
 
     def __len__(self) -> int:
+        """Number of events this dataset yields: its k-fold split if it has one, else every event.
+
+        Lightning schedules the validation loop from the length of the training loader, so
+        reporting the full dataset for a k-fold split would let an epoch end before validation
+        is ever triggered.
+        """
+        kfold = getattr(self, "kfold", None)
+
+        if kfold is not None:
+            return kfold.n_events
+
         return self.features_ingestor.length
 
     def get_padding_length(self, array: ak.Array) -> int:

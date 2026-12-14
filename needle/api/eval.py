@@ -26,6 +26,7 @@ from torch.func import functional_call, vmap
 
 from needle.api.aggregation import aggregate_siblings
 from needle.api.config import load_config
+from needle.ml.uncertainty import WeightPosterior, posterior_from_checkpoint
 from needle.utils.config_schema import AggregationSpec, EstimatorConfig, MainConfig
 from needle.utils.config_utils import hydra_instantiate, merge_systematic_config
 from needle.utils.logging import ColorFormatter
@@ -43,9 +44,10 @@ def load_snapshot(
 ) -> _EstimatorSnapshot:
     """Load a snapshot and unflatten the checkpoints of the given estimator.
 
-    Each key is a urlencoded query string ``est=<estimator>&syst=<systematic>&ensem=<ensemble>
-    &fold=<fold_index>`` (see `needle.tasks.base.estimator.BaseEstimatorTask.input_model_paths`
-    and `needle.tasks.base.main.BaseMainTask.snapshot_as_dict`).
+    Each key is a urlencoded query string
+    ``est=<estimator>&syst=<systematic>&ensem=<ensemble>&fold=<fold_index>``
+    (see `needle.tasks.base.estimator.BaseEstimatorTask.input_model_paths` and
+    `needle.tasks.base.main.BaseMainTask.snapshot_as_dict`).
 
     Args:
         results_path: Directory containing the snapshot file.
@@ -56,7 +58,7 @@ def load_snapshot(
         A nested mapping.
 
     For example::
-    ```
+
         {
             "nominal": {
                 0: {0: "checkpoints/nominal_0_0.ckpt", 1: "checkpoints/nominal_0_1.ckpt"},
@@ -66,7 +68,6 @@ def load_snapshot(
                 0: {0: "checkpoints/shifted_0_0.ckpt"},
             },
         }
-    ```
 
     The keys are `systematic` names, `ensemble` indices, and `fold` indices,
     respectively. The innermost values are checkpoint paths.
@@ -150,6 +151,73 @@ def _checkpoint_scores(checkpoint: Dict[str, Any]) -> Dict[str, float]:
                 scores[state["monitor"]] = score
 
     return scores
+
+
+class LoadedLeaf(NamedTuple):
+    """One checkpoint, ready for evaluation."""
+
+    model: nn.Module  # frozen, in eval mode
+    scores: Dict[str, float]  # see `_checkpoint_scores`
+    posterior: Optional[WeightPosterior]  # the weight posterior of an uncertainty method, named as in `model`
+
+
+def load_leaf(
+    model_config: Any,
+    dataset_config: Any,
+    ckpt_path: str,
+    device: torch.device,
+    input_models: Optional[Dict[str, str]] = None,
+) -> LoadedLeaf:
+    """Load one checkpoint into a frozen, eval-mode model on `device`, together with the scores
+    its training recorded (see `_checkpoint_scores`) and, if the run used an uncertainty method
+    (`needle.ml.uncertainty`), the posterior over the model's weights.
+
+    `input_models` is the upstream-checkpoint map an estimator with ``requires`` was trained with;
+    it is only passed on when given, so models without upstream estimators are built as before.
+    """
+    kwargs: Dict[str, Any] = {"dataset_config": dataset_config}
+    if input_models:
+        kwargs["input_models"] = input_models
+
+    lightning_module = hydra_instantiate(model_config, **kwargs)
+
+    if hasattr(lightning_module, "configure_model"):
+        lightning_module.configure_model()
+
+    checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
+    state_dict = checkpoint.get("state_dict", checkpoint)
+    lightning_module.load_state_dict(_clean_state_dict(state_dict, lightning_module))
+    posterior = posterior_from_checkpoint(checkpoint) if isinstance(checkpoint, dict) else None
+
+    # Unwrap the Lightning module so `forward()` matches the raw model's signature.
+    if isinstance(lightning_module, L.LightningModule) and hasattr(lightning_module, "model"):
+        if not isinstance(lightning_module.model, torch.nn.Module):
+            raise ValueError(f"LightningModule {lightning_module} does not wrap around a torch.nn.Module")
+
+        model = lightning_module.model
+        if posterior is not None:  # the posterior was collected on the Lightning module
+            posterior = posterior.subset("model")
+    else:
+        model = lightning_module  # fallback in case lightning_module actually torch module
+
+    model.eval().to(device)
+
+    for param in model.parameters():
+        param.requires_grad = False
+
+    return LoadedLeaf(model, _checkpoint_scores(checkpoint), posterior)
+
+
+def load_leaf_model(
+    model_config: Any,
+    dataset_config: Any,
+    ckpt_path: str,
+    device: torch.device,
+    input_models: Optional[Dict[str, str]] = None,
+) -> Tuple[nn.Module, Dict[str, float]]:
+    """The model and scores of `load_leaf`."""
+    leaf = load_leaf(model_config, dataset_config, ckpt_path, device, input_models)
+    return leaf.model, leaf.scores
 
 
 def _module_device(module: nn.Module) -> torch.device:
@@ -393,30 +461,7 @@ class Estimator(nn.Module):
         """Load one checkpoint into a frozen, eval-mode model on `device`, together with the scores
         its training recorded (see `_checkpoint_scores`).
         """
-        lightning_module = hydra_instantiate(model_config, dataset_config=dataset_config)
-
-        if hasattr(lightning_module, "configure_model"):
-            lightning_module.configure_model()
-
-        checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
-        state_dict = checkpoint.get("state_dict", checkpoint)
-        lightning_module.load_state_dict(_clean_state_dict(state_dict, lightning_module))
-
-        # Unwrap the Lightning module so `forward()` matches the raw model's signature.
-        if isinstance(lightning_module, L.LightningModule) and hasattr(lightning_module, "model"):
-            if not isinstance(lightning_module.model, torch.nn.Module):
-                raise ValueError(f"LightningModule {lightning_module} does not wrap around a torch.nn.Module")
-
-            model = lightning_module.model
-        else:
-            model = lightning_module  # fallback in case lightning_module actually torch module
-
-        model.eval().to(device)
-
-        for param in model.parameters():
-            param.requires_grad = False
-
-        return model, _checkpoint_scores(checkpoint)
+        return load_leaf_model(model_config, dataset_config, ckpt_path, device)
 
     def _vectorized_group(self, systematic: str) -> _VectorizedSiblings:
         """Build (and cache) the `_VectorizedSiblings` batching every ensemble/fold sibling under

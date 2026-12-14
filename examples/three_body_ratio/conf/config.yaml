@@ -1,0 +1,22 @@
+# Neural likelihood-ratio estimation on three-body decays.
+#
+# One estimator, trained `ensembles.num` x `folds` times: every ensemble member is an independently
+# initialised classifier, and every fold holds out a different tenth of the events for validation.
+# The defaults below train 100 x 10 = 1000 networks.
+results_path: "runs/three_body_ratio"
+
+estimators:
+  ratio:
+    model: ratio_classifier
+    datamodule: padded
+    dataset: three_body_ratio
+    trainer: default
+    expands:
+      ensembles:
+        num: 100
+        aggregation:
+          method: mean
+      folds:
+        num: 10
+        aggregation:
+          method: mean

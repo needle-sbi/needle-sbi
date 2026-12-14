@@ -102,27 +102,40 @@ def brute_force_length(
 
 
 def brute_force_row_group_divisions(
-    path: str,
+    paths: list[str],
 ) -> tuple[int, ...]:
-    """Resolve per-row-group divisions directly from a single parquet file's metadata.
+    """Resolve per-row-group divisions directly from one or more parquet files' metadata.
 
-    Used as a fallback for a single input file whose partitions were split by row group (e.g.
-    via ``dak.from_parquet(..., split_row_groups=True)``), matching one partition per row group.
+    Used as a fallback for input files whose partitions were split by row group (e.g. via
+    ``dak.from_parquet(..., split_row_groups=True)``), matching one partition per row group.
     Unlike :func:`brute_force_divisions`, which produces only one boundary per *file*, this
-    produces one boundary per *row group* within a single file.
+    produces one boundary per *row group*, concatenated across all files in the given order.
 
     Args:
-        path (str): Path to a single parquet file (not a glob pattern, not a list).
+        paths (list[str]): List of unique file paths (without wildcards) to loop over, in the
+            same order used by the corresponding dask/dask_awkward partitions (e.g. as resolved
+            by :func:`resolve_paths`). A single-file input is simply a length-1 list.
 
     Returns:
-        tuple[int, ...]: Cumulative row counts, one entry per row group, starting at zero. Has
-            length `num_row_groups + 1`, matching dask's `npartitions + 1` divisions convention.
+        tuple[int, ...]: Cumulative row counts, one entry per row group across all files,
+            starting at zero. Has length `total_num_row_groups + 1`, matching dask's
+            `npartitions + 1` divisions convention (assuming one partition per row group).
+
+    Note:
+        This is a metadata-only reconstruction: it assumes dask assigned exactly one partition
+        per row group (true for ``split_row_groups=True``, file order matching `paths`). It
+        cannot account for other splitting schemes (e.g. ``split_row_groups=<int>``, which groups
+        several row groups per partition, or blocksize-based splitting). Callers should validate
+        the result's length against the array's actual `npartitions` and treat a mismatch as an
+        error rather than silently using misaligned divisions.
     """
-    parquet_file = pq.ParquetFile(path)
     divisions: list[int] = [0]
 
-    for row_group_index in range(parquet_file.num_row_groups):
-        divisions.append(parquet_file.metadata.row_group(row_group_index).num_rows)
+    for path in paths:
+        parquet_file = pq.ParquetFile(path)
+
+        for row_group_index in range(parquet_file.num_row_groups):
+            divisions.append(parquet_file.metadata.row_group(row_group_index).num_rows)
 
     array = np.cumsum(np.array(divisions))
     return tuple(array.tolist())  # type: ignore

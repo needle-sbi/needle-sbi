@@ -186,6 +186,18 @@ def delphes_sample_parquet(check_cli_path) -> str:
     return check_cli_path("DELPHES_DATA_PARQUET", "parquet")
 
 
+@pytest.fixture()
+def three_body_data_root(check_cli_path) -> str:
+    """Root directory containing one subfolder per parquet-writer backend, each holding parquet
+    file(s) generated (externally, outside this repo) from the same three-body-decay dataset.
+
+    Used to cross-check `Ingestor`/divisions behavior against parquet files produced by different
+    writer libraries (pyarrow, pandas+pyarrow, pandas+fastparquet, fastparquet, dask.dataframe,
+    dask-awkward, polars, Ray Data, ...). See tests/ingestion/test_three_body_multi_writer.py.
+    """
+    return check_cli_path("THREE_BODY_DATA_ROOT", "parquet")
+
+
 class MainConfigFactory(Protocol):
     def __call__(self, overrides: list[str] | None = None) -> MainConfig:
         ...

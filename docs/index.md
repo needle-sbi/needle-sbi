@@ -60,6 +60,8 @@ With a minimal setup, NEEDLE gives you:
 - [PyTorch Lightning training](concepts/lightning_and_hydra_integration.md#lightning) with check-pointing and MLflow logging built in
 - [Easily access trained models](setup/usage.md#accessing-trained-models) using the `dag_snapshot.json` mapping every trained model to its
     checkpoint path, produced automatically at the end of a run
+- [Load a finished run as one model](concepts/pseudo_model.md) with `needle.load`: every trained
+    network combined into a single `torch.nn.Module`, evaluated serially, vectorised or on several GPUs
 - Accessible from the Command Line Interface via `law run`/`b2luigi run`, or as a python package
 :::
 
@@ -116,6 +118,8 @@ concepts/b2luigi_tasks
 concepts/lightning_and_hydra_integration
 concepts/hydra_config
 concepts/downstream_tasks
+concepts/pseudo_model
+concepts/uncertainty
 concepts/dask_awkward
 ```
 
@@ -125,6 +129,7 @@ concepts/dask_awkward
 :hidden:
 
 examples/fair_universe_demo/index
+examples/three_body_ratio/index
 ```
 
 ```{toctree}

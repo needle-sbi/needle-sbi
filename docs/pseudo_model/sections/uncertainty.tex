@@ -1,0 +1,248 @@
+\section{Uncertainty of the output}
+\label{sec:uncertainty}
+
+A neural surrogate of a likelihood or a likelihood ratio is an estimate, and a scientific result
+that uses it needs to know how far the estimate can be trusted. This is what the ensemble level
+of the training graph is for. Training the same network many times does improve the average
+slightly, but its main product is the \emph{spread}: a measurement, at every point $x$, of how much
+the answer depends on things that were not meant to matter.
+
+This section describes how \needle{} turns that spread into an uncertainty of the pseudo-model
+output, and the first method that widens what the spread can see: SWAG.
+
+\subsection{What can and cannot be measured}
+
+For a likelihood-ratio estimator the event-to-event randomness of the data is not an uncertainty
+of the output: it is exactly what $r(x)$ describes. What is uncertain is the function $\hat r$
+itself. Its error has three sources, and a method can only report the ones it varies.
+
+\begin{center}\small
+\begin{tabular}{@{}p{0.27\linewidth}p{0.38\linewidth}p{0.27\linewidth}@{}}
+\toprule
+Source & What it is & Seen by \\
+\midrule
+Initialisation and optimisation & Two trainings on the same data end in different networks. &
+  the spread between ensemble members \\
+Weights not pinned down & Around one solution, many weight settings fit the data about equally
+  well. & SWAG (this section) \\
+Finite training sample & Another sample of the same size would give another network. &
+  folds, partly; bootstrap (not implemented) \\
+Model choice & Architecture, training length and inputs limit what can be learned. All networks
+  of a run share this error. & nothing in a single run \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The last row matters for reading every number that follows: an uncertainty built from the spread
+of networks is a lower bound on the error. \Cref{sec:walkuncertainty} measures how close the bound
+is in the worked example, where the exact ratio is known.
+
+\subsection{Design: a posterior over weights, stored in the checkpoint}
+
+An uncertainty method in \needle{} has two halves that meet in the checkpoint.
+
+\begin{description}[leftmargin=1.5em, style=nextline]
+\item[During training]
+  a Lightning callback observes the network and builds a \emph{weight posterior}: a distribution
+  over the parameters of that one network. It is written into the Lightning checkpoint under the
+  key \code{uncertainty}, next to the trained weights.
+\item[At evaluation]
+  the posterior is read back and sampled. Each sample is a complete set of parameters, that is,
+  one more network of the same architecture.
+\end{description}
+
+Three consequences follow from this choice, and they are the reason for it.
+
+\begin{itemize}[leftmargin=1.5em]
+\item \textbf{The training graph does not change.} There is still one task and one checkpoint per
+  ensemble member and fold. A method is turned on in the configuration of the ensemble level; no
+  task is added.
+\item \textbf{The method does not know what the network computes.} Both halves handle parameters
+  by name. The same method therefore applies to a classifier used for a likelihood ratio, to a
+  normalising flow or a diffusion model used for a likelihood, and to networks written later.
+\item \textbf{The pseudo-model needs no new execution path.} Weight samples have the fingerprint
+  of the network they were drawn for, so they join its group as ordinary members and are evaluated
+  serially, vectorised or across GPUs like any other (\cref{sec:methods}).
+\end{itemize}
+
+The interface is two abstract classes in \code{needle.ml.uncertainty.base}. A
+\code{WeightPosterior} provides \code{mean()}, \code{sample(generator, scale)},
+\code{state\_dict()} and \code{from\_state\_dict()}. An \code{UncertaintyCallback} exposes the
+posterior it collects and stores it in every checkpoint. A method is one subclass of each,
+registered under a name; \cref{sec:reference} lists the objects.
+
+\subsection{The controls}
+
+A method is turned on per estimator, on the ensemble level of its expansion:
+
+\begin{lstlisting}[language=yaml]
+estimators:
+  ratio:
+    expands:
+      ensembles:
+        num: 10
+        aggregation: {method: mean}
+        uncertainty:
+          method: swag        # null (default) turns it off
+          samples: 20         # weight samples drawn per network by needle.load
+          scale: 0.5          # multiplies the covariance of the posterior
+          options:            # passed to the training callback of the method
+            start_epoch: 15
+            rank: 20
+            lr: 3.0e-4
+      folds: {num: 10, aggregation: {method: mean}}
+\end{lstlisting}
+
+\code{method} and \code{options} act at training time. \code{samples} and \code{scale} are
+defaults for evaluation and can be overridden when the run is loaded, without retraining:
+
+\begin{lstlisting}[language=Python]
+model = needle.load("runs/my_run")                  # samples and scale from the config
+model = needle.load("runs/my_run", samples=50)      # more samples per network
+model = needle.load("runs/my_run", samples=0)       # the trained weights only
+\end{lstlisting}
+
+A run trained without a method loads exactly as before.
+
+\subsection{SWAG}
+
+Stochastic Weight Averaging--Gaussian (Maddox et al., NeurIPS 2019) reads the uncertainty of the
+weights off the path of the optimiser. Towards the end of training, with the learning rate held
+constant, stochastic gradient descent no longer converges: it moves around a solution, further in
+directions the data constrain weakly. SWAG records the weights $\theta_i$ once per epoch during
+this phase and keeps three statistics of the $T$ recorded snapshots:
+\begin{align*}
+  \bar\theta &= \frac1T \sum_{i=1}^{T} \theta_i
+    && \text{the running mean,} \\
+  \Sigma_\mathrm{diag} &= \overline{\theta^2} - \bar\theta^{\,2}
+    && \text{a variance per weight,} \\
+  D &= \big[\theta_{T-K+1} - \bar\theta_{T-K+1},\; \dots,\; \theta_T - \bar\theta_T\big]
+    && \text{the last $K$ deviations, a $d \times K$ matrix,}
+\end{align*}
+where $\bar\theta_i$ is the running mean after snapshot $i$ and $d$ the number of weights. The
+weights are taken to follow a Gaussian whose covariance is the sum of the diagonal and of the
+low-rank estimate, times a scale $s$:
+\[
+  \theta \;\sim\; \mathcal{N}\!\Big(\bar\theta,\;\; s\,\big(\Sigma_\mathrm{diag}
+      + \tfrac{1}{K-1}\, D D^{\top}\big)\Big).
+\]
+A sample needs no $d \times d$ matrix:
+\[
+  \theta \;=\; \bar\theta + \sqrt{s}\,\Big(\Sigma_\mathrm{diag}^{1/2}\, z_1
+      + \tfrac{1}{\sqrt{K-1}}\, D\, z_2\Big),
+  \qquad z_1 \sim \mathcal{N}(0, I_d),\quad z_2 \sim \mathcal{N}(0, I_K).
+\]
+The diagonal term lets every weight vary on its own; the low-rank term moves the weights together
+in the $K$ directions the optimiser explored last. With $s = \tfrac12$, the default and the value
+of the original paper, the covariance is the average of the two estimates.
+
+\paragraph{Implementation.}
+\code{SWAGPosterior} holds the three statistics and draws samples. The moments are accumulated in
+double precision, because the variance is the small difference of two nearly equal numbers. The
+callback \code{SWAG} has three options:
+
+\begin{center}\small
+\begin{tabular}{@{}lp{0.72\linewidth}@{}}
+\toprule
+Option & Meaning \\
+\midrule
+\code{start\_epoch} & First epoch whose weights are recorded, counted from 0; a number between 0
+  and 1 is a fraction of the training length. Earlier epochs are ordinary training. Default 0.75. \\
+\code{rank} & Number $K$ of deviations kept. 0 keeps only the variance per weight. Default 20. \\
+\code{lr} & Learning rate held from \code{start\_epoch} on, overriding the scheduler of the model.
+  Without it the scheduler stays in charge. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The checkpoint grows by $K + 2$ copies of the weights. For the 13\,377-parameter networks of the
+worked example that is about one megabyte.
+
+\paragraph{What decides the width.}
+The spread of the snapshots is set by the noise of the optimiser, and therefore by the learning
+rate and the batch size, not only by the data. A larger \code{lr} gives a wider posterior. SWAG
+does not fix this number, and neither does the scale $s$. Both have to be chosen, and the choice
+can only be checked against something known: a validation sample with a known answer, or a closure
+test such as the one in \cref{sec:walkuncertainty}.
+
+\subsection{From samples to an uncertainty}
+
+With weight samples the pseudo-model evaluates $N \times M$ networks: $M$ samples for each of the
+$N$ trained networks (ensemble members times folds). Their outputs form one more axis,
+\[
+  Y \in \mathbb{R}^{S \times E \times F \times M \times B \times \cdots},
+\]
+and the aggregated output averages over $M$ first, since the samples stand for one leaf.
+\Cref{fig:multiswag} shows the structure.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  net/.style={circle, draw=nblue, fill=nblue!12, minimum size=5.5mm, inner sep=0pt},
+  smp/.style={circle, draw=nyellow!80!black, fill=nyellow!25, minimum size=2.6mm, inner sep=0pt},
+  agg/.style={rectangle, rounded corners=2pt, draw=norange, fill=norange!12, minimum height=6mm,
+              minimum width=16mm, inner sep=2pt},
+  >=Stealth]
+  \foreach \i/\x in {1/0, 2/3.6, 3/7.2} {
+    \node[net] (n\i) at (\x, 0) {};
+    \foreach \j/\dx in {1/-0.9, 2/-0.45, 3/0, 4/0.45, 5/0.9} {
+      \node[smp] (s\i\j) at (\x+\dx, -1.25) {};
+      \draw[->, muted, thin] (n\i) -- (s\i\j);
+    }
+    \node[agg] (m\i) at (\x, -2.45) {$\mu_n,\ \sigma_n^2$};
+    \foreach \j in {1,...,5} { \draw[->, muted, thin] (s\i\j) -- (m\i); }
+  }
+  \node[agg, minimum width=58mm] (out) at (3.6, -3.75)
+    {$\bar y = \tfrac1N\sum_n \mu_n \qquad \sigma^2 = \tfrac1N\sum_n \sigma_n^2 + \operatorname{Var}_n[\mu_n]$};
+  \foreach \i in {1,2,3} { \draw[->, muted] (m\i) -- (out); }
+  \node[anchor=west, text=muted] at (8.6, 0) {trained networks ($N$)};
+  \node[anchor=west, text=muted] at (8.6, -1.25) {weight samples ($M$ each)};
+  \node[anchor=west, text=muted] at (8.6, -2.45) {per network};
+  \node[anchor=west, text=muted] at (8.6, -3.75) {output};
+\end{tikzpicture}
+\caption{Weight samples in the pseudo-model. Every trained network (blue) is replaced by $M$
+networks drawn from its posterior (yellow). Their mean and variance describe that network; the mean
+and variance over the networks give the output and its uncertainty.}
+\label{fig:multiswag}
+\end{figure}
+
+\code{model.uncertainty(x)} returns the mean, the total uncertainty and its two parts. With
+$y_{nm}$ the output of sample $m$ of network $n$, and $\mu_n$, $\sigma_n^2$ their mean and
+variance over $m$,
+\begin{equation}
+  \sigma^2(x) \;=\;
+  \underbrace{\frac1N \sum_{n} \sigma_n^2(x)}_{\text{within}^2}
+  \;+\;
+  \underbrace{\operatorname{Var}_n\big[\mu_n(x)\big]}_{\text{between}^2} .
+  \label{eq:totalvariance}
+\end{equation}
+This is the variance of a mixture of $N$ Gaussians, one per trained network: the combination of an
+ensemble with SWAG is known as MultiSWAG. \emph{Within} is what one training leaves open;
+\emph{between} is how much independent trainings disagree. The second term is corrected by
+$\text{within}^2/M$, the noise that a finite number of samples adds to each $\mu_n$. For a run
+without a method, within is zero and the result is the spread between the networks.
+
+Two properties of \cref{eq:totalvariance} should be kept in mind.
+
+\begin{itemize}[leftmargin=1.5em]
+\item It is the spread of \emph{one network} around the average, not the error of the average. It
+  does not shrink as networks are added; more networks make it better determined
+  (\cref{fig:accuracy}).
+\item The statistics are taken on whatever the networks return. A \code{transform} argument applies
+  a function first, which is how the uncertainty of $\log r(x)$ is obtained from classifier scores:
+\end{itemize}
+
+\begin{lstlisting}[language=Python]
+mean, std, within, between = model.uncertainty(x, transform=needle.log_density_ratio)
+\end{lstlisting}
+
+\paragraph{Reproducibility.}
+The samples are drawn when the run is loaded, from a generator seeded with the \code{seed}
+argument of \code{needle.load} and the position of the network in the graph. The same seed gives
+the same model on any machine and with any execution method.
+
+\paragraph{Cost.}
+Evaluation costs $N \times M$ forward passes. For a fixed budget, more networks with fewer samples
+each is the better split: within is an average over networks, so a handful of samples per network
+suffices, while between needs enough networks to estimate a variance.

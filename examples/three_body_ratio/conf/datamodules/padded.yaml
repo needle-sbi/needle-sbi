@@ -1,0 +1,6 @@
+_target_: needle.ml.lightning.datamodules.padded_datamodule.PaddedDataModule
+multiprocessing_type: torch
+batch_size: 1024
+n_workers: 0
+shuffle_partitions: true
+shuffle_events: true

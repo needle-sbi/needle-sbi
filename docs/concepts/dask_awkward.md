@@ -114,10 +114,9 @@ Steps:
    fold (1). These do not use percentages, but using 5 folds automatically implies a 80% training to
    evaluation ratio.
  2. Loop over valid partitions in the IterableDataset and potentially slice and array. This can be
-   done with the :prop:`ml.data.KFold.partitions` dict. The slicing index is either
+   done with the :prop:`ml.data.KFold.partitions` dict. The value for each partition is either
     - None: Do not slice this partition
-    - int > 0: Slice until this event number
-    - int < 0. Slice from this event on
+    - A list of `(start, stop)` ranges of event numbers local to the partition: keep only these
     More info in the corresponding docstring.
  3. Finally, for simplicity, use the :func:`ml.data.io.load_partition()` function that does this
    automatically for you.

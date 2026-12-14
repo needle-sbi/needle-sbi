@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pseudo-model benchmark</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface: #fcfcfb; --panel: #f4f3f0; --ink: #0b0b0b; --ink-2: #52514e; --grid: #e4e3df; --line: #cfcec8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --surface: #1a1a19; --panel: #242422; --ink: #f0efec; --ink-2: #c3c2b7; --grid: #32322f; --line: #45453f;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --surface: #1a1a19; --panel: #242422; --ink: #f0efec; --ink-2: #c3c2b7; --grid: #32322f; --line: #45453f;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--surface); color: var(--ink); font: 15px/1.45 system-ui, sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.note { margin: 0 0 16px; color: var(--ink-2); max-width: 75ch; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px 16px; padding: 12px; background: var(--panel); border-radius: 8px; }
+  .controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-2); }
+  select, button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 8px; }
+  .seg { display: flex; }
+  .seg button { border-radius: 0; margin-left: -1px; cursor: pointer; }
+  .seg button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+  .seg button:last-child { border-radius: 0 6px 6px 0; }
+  .seg button[aria-pressed="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+  h2 { font-size: 16px; margin: 20px 0 6px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0 0 4px; font-size: 13px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .key { width: 18px; height: 3px; border-radius: 2px; display: inline-block; }
+  .chart { position: relative; }
+  svg { width: 100%; height: auto; display: block; }
+  svg text { fill: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+  svg .axis-title { fill: var(--ink); font-size: 13px; }
+  .tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--line);
+    border-radius: 6px; padding: 8px 10px; font-size: 13px; box-shadow: 0 2px 10px rgb(0 0 0 / .12); display: none;
+    white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .tip b { display: block; margin-bottom: 4px; }
+  .tip div { display: flex; align-items: center; gap: 6px; justify-content: space-between; }
+  .tip div span:first-child { display: inline-flex; align-items: center; gap: 6px; margin-right: 14px; }
+  .empty { color: var(--ink-2); padding: 40px 0; text-align: center; }
+  details { margin-top: 16px; }
+  summary { cursor: pointer; color: var(--ink-2); }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 4px 12px; text-align: right; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--ink-2); font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Pseudo-model inference benchmark</h1>
+  <p class="note" id="note"></p>
+  <div class="controls">
+    <label>Dataset<select id="dataset"></select></label>
+    <label>Horizontal axis
+      <span class="seg" id="xaxis">
+        <button data-x="n" aria-pressed="true">Networks</button><button data-x="p">Parameters</button><button data-x="b">Batch size</button>
+      </span>
+    </label>
+    <label>Network series<select id="series"></select></label>
+    <label><span id="fixed1-label"></span><select id="fixed1"></select></label>
+    <label><span id="fixed2-label"></span><select id="fixed2"></select></label>
+    <label>Measure<select id="metric">
+      <option value="call">Time per call (ms)</option>
+      <option value="event">Time per event (µs)</option>
+      <option value="speedup">Speed-up over baseline</option>
+    </select></label>
+  </div>
+  <h2 id="title"></h2>
+  <div class="legend" id="legend"></div>
+  <div class="chart" id="chart"><svg id="svg" viewBox="0 0 960 460" role="img"></svg><div class="tip" id="tip"></div></div>
+  <details><summary>Show these values as a table</summary><div class="scroll"><table id="table"></table></div></details>
+</main>
+<script>
+const DATA = __DATA__, LIGHT = __LIGHT__, DARK = __DARK__;
+const DIM = {n: {col: 2, label: "Number of networks", short: "Networks"},
+             p: {col: 3, label: "Parameters per network", short: "Network size"},
+             b: {col: 4, label: "Batch size (events)", short: "Batch size"}};
+const $ = id => document.getElementById(id);
+const state = {x: "n"};
+const dark = () => getComputedStyle(document.documentElement).colorScheme.includes("dark");
+const colour = i => (dark() ? DARK : LIGHT)[i % LIGHT.length];
+const human = v => v >= 1e6 ? +(v / 1e6).toPrecision(3) + "M" : v >= 1e3 ? +(v / 1e3).toPrecision(3) + "k" : String(+v.toPrecision(3));
+const fmt = v => v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v >= 1 ? v.toFixed(2) : v.toPrecision(2);
+const median = a => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const uniq = a => [...new Set(a)].sort((x, y) => x - y);
+
+function fill(select, values, labeller, keep) {
+  const previous = keep ? select.value : null;
+  select.innerHTML = "";
+  for (const v of values) { const o = document.createElement("option"); o.value = v; o.textContent = labeller(v); select.append(o); }
+  if (previous !== null && values.map(String).includes(previous)) select.value = previous;
+}
+
+function refreshControls(keep) {
+  const ds = DATA[$("dataset").value];
+  $("note").textContent = ds.note;
+  fill($("series"), [...new Set(ds.rows.map(r => r[1]))].sort(), v => v, keep);
+  const rows = ds.rows.filter(r => r[1] === $("series").value);
+  const sizeLabel = {};
+  for (const r of rows) sizeLabel[r[3]] = `${human(r[3])} (${r[6]})`;
+  const others = Object.keys(DIM).filter(k => k !== state.x);
+  others.forEach((k, i) => {
+    $(`fixed${i + 1}-label`).textContent = DIM[k].short;
+    const select = $(`fixed${i + 1}`);
+    select.dataset.dim = k;
+    const values = uniq(rows.map(r => r[DIM[k].col]));
+    fill(select, values, v => k === "p" ? sizeLabel[v] : human(+v), keep);
+    if (!keep) select.value = k === "n" ? values[values.length - 1] : k === "p" ? values[values.length >> 1] : values[Math.min(1, values.length - 1)];
+  });
+}
+
+function curves() {
+  const ds = DATA[$("dataset").value], xcol = DIM[state.x].col, metric = $("metric").value;
+  const fixed = [$("fixed1"), $("fixed2")].map(s => [DIM[s.dataset.dim].col, +s.value]);
+  const rows = ds.rows.filter(r => r[1] === $("series").value && fixed.every(([c, v]) => r[c] === v));
+  const baseIndex = ds.strategies.findIndex(s => s.key === ds.baseline);
+  const collect = index => {
+    const by = new Map();
+    for (const r of rows) if (r[0] === index) {
+      const value = metric === "event" ? r[5] * 1e3 / r[4] : r[5];
+      if (!by.has(r[xcol])) by.set(r[xcol], []);
+      by.get(r[xcol]).push(value);
+    }
+    return new Map([...by].map(([x, values]) => [x, median(values)]));
+  };
+  const base = collect(baseIndex);
+  return ds.strategies.map((s, i) => {
+    let points = [...collect(i)];
+    if (metric === "speedup") points = points.filter(([x]) => base.has(x)).map(([x, y]) => [x, base.get(x) / y]);
+    return {label: s.label, index: i, points: points.sort((a, b) => a[0] - b[0])};
+  }).filter(c => c.points.length);
+}
+
+function ticks(lo, hi) {
+  const out = [];
+  for (let e = Math.floor(Math.log10(lo)); e <= Math.ceil(Math.log10(hi)); e++)
+    for (const m of [1, 2, 5]) { const v = m * 10 ** e; if (v >= lo * 0.999 && v <= hi * 1.001) out.push(v); }
+  if (out.length > 9) return out.filter(v => /^1/.test(v.toExponential()));
+  return out.length >= 2 ? out : [lo, hi];
+}
+
+function draw() {
+  const ds = DATA[$("dataset").value], metric = $("metric").value, list = curves();
+  const unit = {call: "ms per call", event: "µs per event", speedup: "× baseline"}[metric];
+  const yTitle = {call: "Time per call (ms)", event: "Time per event (µs)", speedup: `Speed-up over ${ds.strategies.find(s => s.key === ds.baseline)?.label ?? "baseline"}`}[metric];
+  const fixedText = [$("fixed1"), $("fixed2")].map(s => `${DIM[s.dataset.dim].short.toLowerCase()} ${s.selectedOptions[0]?.textContent ?? ""}`).join(", ");
+  $("title").textContent = `${yTitle} vs ${DIM[state.x].label.toLowerCase()} — ${$("series").value}, ${fixedText}`;
+  $("legend").innerHTML = list.map(c => `<span><i class="key" style="background:${colour(c.index)}"></i>${c.label}</span>`).join("");
+  const svg = $("svg"), W = 960, H = 460, m = {l: 64, r: 20, t: 12, b: 48};
+  const all = list.flatMap(c => c.points);
+  if (!all.length) { svg.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">No measurements for this selection</text>`; $("table").innerHTML = ""; return; }
+  let [x0, x1] = [Math.min(...all.map(p => p[0])), Math.max(...all.map(p => p[0]))];
+  let [y0, y1] = [Math.min(...all.map(p => p[1])), Math.max(...all.map(p => p[1]))];
+  if (metric === "speedup") { y0 = Math.min(y0, 1); y1 = Math.max(y1, 1); }
+  if (x0 === x1) { x0 /= 2; x1 *= 2; }
+  y0 /= 1.25; y1 *= 1.25;
+  const sx = v => m.l + (Math.log(v / x0) / Math.log(x1 / x0)) * (W - m.l - m.r);
+  const sy = v => H - m.b - (Math.log(v / y0) / Math.log(y1 / y0)) * (H - m.t - m.b);
+  const xs = uniq(all.map(p => p[0]));
+  let g = "";
+  for (const t of ticks(y0, y1)) g += `<line x1="${m.l}" x2="${W - m.r}" y1="${sy(t)}" y2="${sy(t)}" stroke="var(--grid)"/><text x="${m.l - 8}" y="${sy(t) + 4}" text-anchor="end">${human(t)}</text>`;
+  const xt = xs.length <= 12 ? xs : ticks(x0, x1);
+  for (const t of xt) g += `<line x1="${sx(t)}" x2="${sx(t)}" y1="${H - m.b}" y2="${H - m.b + 5}" stroke="var(--line)"/><text x="${sx(t)}" y="${H - m.b + 20}" text-anchor="middle">${human(t)}</text>`;
+  g += `<line x1="${m.l}" x2="${W - m.r}" y1="${H - m.b}" y2="${H - m.b}" stroke="var(--line)"/>`;
+  if (metric === "speedup") g += `<line x1="${m.l}" x2="${W - m.r}" y1="${sy(1)}" y2="${sy(1)}" stroke="var(--ink-2)" stroke-width="1"/>`;
+  g += `<text class="axis-title" x="${(m.l + W - m.r) / 2}" y="${H - 8}" text-anchor="middle">${DIM[state.x].label}</text>`;
+  g += `<text class="axis-title" transform="translate(16 ${(m.t + H - m.b) / 2}) rotate(-90)" text-anchor="middle">${yTitle}</text>`;
+  for (const c of list) {
+    const d = c.points.map((p, i) => `${i ? "L" : "M"}${sx(p[0]).toFixed(1)} ${sy(p[1]).toFixed(1)}`).join("");
+    g += `<path d="${d}" fill="none" stroke="${colour(c.index)}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    for (const p of c.points) g += `<circle cx="${sx(p[0])}" cy="${sy(p[1])}" r="4.5" fill="${colour(c.index)}" stroke="var(--surface)" stroke-width="2"/>`;
+  }
+  g += `<line id="cross" y1="${m.t}" y2="${H - m.b}" stroke="var(--ink-2)" stroke-width="1" visibility="hidden"/>`;
+  g += `<rect id="hit" x="${m.l}" y="${m.t}" width="${W - m.l - m.r}" height="${H - m.t - m.b}" fill="transparent"/>`;
+  svg.innerHTML = g;
+  svg.setAttribute("aria-label", $("title").textContent);
+
+  const tip = $("tip"), cross = svg.querySelector("#cross"), hit = svg.querySelector("#hit");
+  hit.onmousemove = event => {
+    const box = svg.getBoundingClientRect(), px = (event.clientX - box.left) * W / box.width;
+    const x = xs.reduce((a, b) => Math.abs(sx(b) - px) < Math.abs(sx(a) - px) ? b : a);
+    cross.setAttribute("x1", sx(x)); cross.setAttribute("x2", sx(x)); cross.setAttribute("visibility", "visible");
+    const lines = list.map(c => [c, c.points.find(p => p[0] === x)]).filter(([, p]) => p).sort((a, b) => b[1][1] - a[1][1]);
+    tip.innerHTML = `<b>${DIM[state.x].short}: ${human(x)}</b>` + lines.map(([c, p]) =>
+      `<div><span><i class="key" style="background:${colour(c.index)}"></i>${c.label}</span><span>${fmt(p[1])} ${unit}</span></div>`).join("");
+    tip.style.display = "block";
+    const left = sx(x) * box.width / W;
+    tip.style.left = (left > box.width / 2 ? left - tip.offsetWidth - 14 : left + 14) + "px";
+    tip.style.top = Math.max(0, event.clientY - box.top - tip.offsetHeight / 2) + "px";
+  };
+  hit.onmouseleave = () => { tip.style.display = "none"; cross.setAttribute("visibility", "hidden"); };
+
+  $("table").innerHTML = `<tr><th>${DIM[state.x].short}</th>${list.map(c => `<th>${c.label}</th>`).join("")}</tr>` +
+    xs.map(x => `<tr><td>${human(x)}</td>${list.map(c => { const p = c.points.find(q => q[0] === x); return `<td>${p ? fmt(p[1]) : "–"}</td>`; }).join("")}</tr>`).join("") +
+    `<tr><td colspan="${list.length + 1}" style="color:var(--ink-2);border:0">${unit}</td></tr>`;
+}
+
+fill($("dataset"), DATA.map((_, i) => i), i => DATA[i].name);
+$("dataset").onchange = () => { refreshControls(false); draw(); };
+$("series").onchange = () => { refreshControls(true); draw(); };
+for (const id of ["fixed1", "fixed2", "metric"]) $(id).onchange = draw;
+for (const button of $("xaxis").children) button.onclick = () => {
+  state.x = button.dataset.x;
+  for (const b of $("xaxis").children) b.setAttribute("aria-pressed", b === button);
+  refreshControls(false); draw();
+};
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
+refreshControls(false); draw();
+</script>
+</body>
+</html>
