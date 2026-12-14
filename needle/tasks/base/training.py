@@ -198,6 +198,11 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
             log_model=False,
         )
 
+    @staticmethod
+    def mlflow_pip_requirements() -> List[str]:
+        """Pip requirements recorded with the logged MLflow model, pinned to the running versions."""
+        return [*mlflow.pytorch.get_default_pip_requirements(), f"lightning=={lightning.__version__}"]  # type: ignore
+
     def run(self) -> None:
         torch.set_float32_matmul_precision("high")
 
@@ -251,7 +256,14 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
         if mlflow_logger:
             with mlflow.start_run(run_id=mlflow_logger.run_id):
                 # pt2 needs a concrete input_example; user models have arbitrary forward() signatures.
-                mlflow.pytorch.log_model(pytorch_model=model, name="model", serialization_format="pickle")  # type: ignore
+                # Explicit pip_requirements skip MLflow's requirement inference, which reloads the model in a
+                # subprocess to record its imports and can take minutes (up to its 120 s timeout).
+                mlflow.pytorch.log_model(  # type: ignore
+                    pytorch_model=model,
+                    name="model",
+                    serialization_format="pickle",
+                    pip_requirements=self.mlflow_pip_requirements(),
+                )
                 mlflow.log_artifact(str(checkpoint_path), artifact_path="checkpoints")
 
         with open(Path(self.output()["model_config"].path), "w") as f:
