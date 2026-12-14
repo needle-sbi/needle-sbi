@@ -38,9 +38,9 @@ cd examples/fair_universe_demo
 law run DownstreamTask --downstream plot --config-file conf/config.yaml
 ```
 
-`plot` is the last task of the analysis chain: it trains the estimators, runs every downstream task it
+`plot` is the last task of the analysis chain. It trains the estimators, runs every downstream task it
 needs and writes the result plots to `<results_path_downstream>/plots`. To see the available
-downstream tasks with a short description, and which ones are already complete, run
+downstream tasks with a short description, run
 `law run MainTask --config-file conf/config.yaml --print-status 0`.
 
 The demo install matters for the `fair_universe_demo.*` `_target_`s shown below (and for b2luigi
@@ -90,31 +90,31 @@ fair_universe_demo/
 ## Models
 
 ### Conditional Normalizing Flow (CNF)
-- **File**: `models/nf_model.py`
-- **Purpose**: Learns density of jet features independently for signal and background events
-- **Architecture**: Quad flow with configurable number of layers
-- **Configured for**: 1-jet and 2-jet event types
-- **Output**: Log-likelihood scores used as discriminative features
+- File: `models/nf_model.py`
+- Purpose: Learns density of jet features independently for signal and background events
+- Architecture: Quad flow with configurable number of layers
+- Configuration: 1-jet and 2-jet event types
+- Output: Log-likelihood scores used as discriminative features
 
 ### Combined Classifier
-- **File**: `models/classifier.py`
-- **Purpose**: Binary classification using normalizing flow scores as features
-- **Architecture**: Separate input towers for 1-jet and 2-jet tensors, shared trunk with classification heads
-- **Input**: Features from pretrained CNF models + raw event features
-- **Output**: Classification scores for signal vs background
+- File: `models/classifier.py`
+- Purpose: Binary classification using normalizing flow scores as features
+- Architecture: Separate input towers for 1-jet and 2-jet tensors, shared trunk with classification heads
+- Input: Features from pretrained CNF models + raw event features
+- Output: Classification scores for signal vs background
 
 ## Data Flow
 
-1. **CNF Training**: Normalizing flows learn unconditional jet feature distributions
+1. CNF Training:
    - Loads jet data via `utils/selection.py` using `createJetData()`
    - Separate models for 1-jet/2-jet, signal/background
 
-2. **Classifier Training**: Uses pretrained CNF outputs as features
+2. Classifier Training: 
    - Loads FAIR Universe parquet data via `utils/datasets.py`
    - Computes CNF scores for all events
    - Trains classifier on combined feature set
 
-3. **Downstream Tasks**: Evaluate and analyze model predictions
+3. Downstream Tasks:
    - Compute histograms with systematic variations
    - Generate plots and statistical tests
    - Validate model performance
