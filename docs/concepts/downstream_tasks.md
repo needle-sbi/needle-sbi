@@ -224,22 +224,24 @@ See [DAG Workflow](task_hierarchy.md) for how the two backends differ.
 
 Because NEEDLE only learns your downstream tasks from the config, they do not appear as nodes in
 law's dependency tree. Instead, `--print-status` on `MainTask` or `DownstreamTask` (law backend)
-lists them after the usual status tree:
+draws them as a graph after the usual status tree:
 
 ```console
 $ law run MainTask --config-file conf/config.yaml --print-status 0
 ...
-Downstream tasks (run one with `--downstream <name>`):
-  histogram  Classifier-score histograms (hist.json) over a JES/TES grid; no plots
-  neyman     Neyman construction for the signal strength mu from the histograms, plus calibration plots
-             [requires: histogram]
-  plot       Final result plots (predicted vs. true mu); runs the whole chain, start here for plots
-             [requires: neyman]
+DownstreamTask()  run one with `--downstream <name>`, requirements are drawn below
+└── plot               Final result plots (predicted vs. true mu); runs the whole chain, start here for plots
+    └── neyman         Neyman construction for the signal strength mu from the histograms, plus calibration plots
+        └── histogram  Classifier-score histograms (hist.json) over a JES/TES grid; no plots
 ```
 
-Each entry shows the `description` from the config, falling back to the first line of the
-`_target_` class docstring, followed by the tasks it `requires` and the number of branches its
-`expands` block creates. Passing an unknown name to `--downstream` fails with the same list.
+As in law's own tree, the tasks a task `requires` are drawn below it; a task required by several
+others is drawn in full once and marked `(see above)` afterwards. Each entry shows the `description`
+from the config, falling back to the first line of the `_target_` class docstring. Tasks with an
+`expands` block get a column between the graph and the description that lists the branches, e.g.
+`x(2 num_jets) x(3 num_lep)`. In a terminal, `DownstreamTask` is green and the task names
+are blue (set `NO_COLOR` to disable). Passing an unknown name to `--downstream` fails with the same
+graph.
 
 (parameter-expansion)=
 ## Parameter expansion

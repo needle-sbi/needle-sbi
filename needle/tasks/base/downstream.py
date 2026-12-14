@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import math
+import os
+import sys
 from functools import cached_property
-from typing import Any, Dict, Mapping, Optional, Type
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, Type
 
 import luigi
 from hydra.utils import get_class
@@ -12,6 +13,10 @@ from needle.utils.config_schema import DownstreamTaskConfig
 from needle.utils.logging import ColorFormatter
 
 logger = ColorFormatter.get_logger("downstream")
+
+_GREEN = "\033[32m"  # law's color for task families
+_BLUE = "\033[34m"
+_RESET = "\033[0m"
 
 
 def downstream_task_summary(task_config: DownstreamTaskConfig) -> str:
@@ -37,28 +42,95 @@ def downstream_task_summary(task_config: DownstreamTaskConfig) -> str:
     return doc.strip().splitlines()[0].strip()
 
 
-def describe_downstream_tasks(downstream_tasks: Optional[Mapping[str, DownstreamTaskConfig]]) -> str:
-    """Human-readable list of the configured downstream tasks, one entry per ``downstream_tasks`` key.
+def _graph_roots(downstream_tasks: Mapping[str, DownstreamTaskConfig]) -> List[str]:
+    """Tasks no other task requires, plus one entry point per group of tasks not reachable from those
+    (circular requirements), so that drawing from the roots shows every task.
+    """
+    required_by_others = {required for task in downstream_tasks.values() for required in task.requires or []}
+    roots: List[str] = []
+    reached: Set[str] = set()
+    candidates = [name for name in downstream_tasks if name not in required_by_others]
+    for name in candidates + list(downstream_tasks):
+        if name in reached:
+            continue
+        roots.append(name)
+        stack = [name]
+        while stack:
+            current = stack.pop()
+            if current in downstream_tasks and current not in reached:
+                reached.add(current)
+                stack.extend(downstream_tasks[current].requires or [])
+    return roots
 
-    Each entry shows the task name with its one-line summary (see ``downstream_task_summary``), plus
-    the downstream tasks it requires and the number of branches its ``expands`` block creates.
+
+def _branch_summary(task_config: DownstreamTaskConfig) -> str:
+    """The expansion of a downstream task, e.g. ``x(2 num_jets) x(3 num_lep)``."""
+    return " ".join(f"x({len(values)} {name})" for name, values in (task_config.expands or {}).items())
+
+
+def describe_downstream_tasks(
+    downstream_tasks: Optional[Mapping[str, DownstreamTaskConfig]], color: Optional[bool] = None
+) -> str:
+    """The configured downstream tasks, drawn as a dependency graph below ``DownstreamTask()``.
+
+    As in law's ``--print-status``, the tasks a task requires are drawn below it. Each line has three
+    columns: the node of the graph (the ``downstream_tasks`` key), the branches its ``expands`` block
+    creates (``x(2 num_jets) x(3 num_lep)``) and its one-line summary (see
+    ``downstream_task_summary``). A task required by several others is drawn in full once and referred
+    to afterwards.
+
+    Args:
+        downstream_tasks: The ``downstream_tasks`` mapping of the config.
+        color: Whether to use ANSI colors. By default only if stdout is a terminal and ``NO_COLOR``
+            is not set.
     """
     if not downstream_tasks:
         return "No downstream tasks configured (add them under `downstream_tasks` in the config)."
 
-    width = max(len(name) for name in downstream_tasks)
-    lines = ["Downstream tasks (run one with `--downstream <name>`):"]
-    for name, task_config in downstream_tasks.items():
-        lines.append(f"  {name:<{width}}  {downstream_task_summary(task_config) or '(no description)'}")
+    if color is None:
+        color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
-        details = []
-        if task_config.requires:
-            details.append("requires: " + ", ".join(task_config.requires))
-        if task_config.expands:
-            n_branches = math.prod(len(values) for values in task_config.expands.values())
-            details.append(f"{n_branches} branches over: " + ", ".join(task_config.expands))
-        if details:
-            lines.append(f"  {'':<{width}}  [{'; '.join(details)}]")
+    def paint(text: str, code: str) -> str:
+        return f"{code}{text}{_RESET}" if color else text
+
+    # (tree prefix, task name, note shown instead of the branches and summary)
+    nodes: List[Tuple[str, str, str]] = []
+    drawn: Set[str] = set()
+
+    def add_node(name: str, ancestors: Tuple[str, ...], prefix: str, is_last: bool) -> None:
+        head = prefix + ("└── " if is_last else "├── ")
+        if name not in downstream_tasks:
+            nodes.append((head, name, "(not configured)"))
+            return
+        if name in ancestors:
+            nodes.append((head, name, "(circular requirement)"))
+            return
+        if name in drawn:
+            nodes.append((head, name, "(see above)"))
+            return
+
+        drawn.add(name)
+        nodes.append((head, name, ""))
+        below = prefix + ("    " if is_last else "│   ")
+        requires = list(downstream_tasks[name].requires or [])
+        for i, required in enumerate(requires):
+            add_node(required, ancestors + (name,), below, i == len(requires) - 1)
+
+    roots = _graph_roots(downstream_tasks)
+    for i, name in enumerate(roots):
+        add_node(name, (), "", i == len(roots) - 1)
+
+    branches = ["" if note else _branch_summary(downstream_tasks[name]) for _, name, note in nodes]
+    graph_width = max(len(head) + len(name) for head, name, _ in nodes)
+    branch_width = max(map(len, branches))
+
+    lines = [f"{paint('DownstreamTask', _GREEN)}()  run one with `--downstream <name>`, requirements are drawn below"]
+    for (head, name, note), branch in zip(nodes, branches):
+        columns = [head + paint(name, _BLUE) + " " * (graph_width - len(head) - len(name))]
+        if branch_width:  # no empty column if nothing expands
+            columns.append(f"{branch:<{branch_width}}")
+        columns.append(note or downstream_task_summary(downstream_tasks[name]))
+        lines.append("  ".join(columns).rstrip())
 
     return "\n".join(lines)
 

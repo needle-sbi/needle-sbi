@@ -505,10 +505,10 @@ class TestLawDownstreamListing:
         out = capsys.readouterr().out
 
         assert "MainTask" in out  # law's own status tree is still printed first
-        assert "Downstream tasks (run one with `--downstream <name>`):" in out
-        assert "histogram  Makes histograms" in out
-        assert "plot       Makes the plots" in out
-        assert "[requires: histogram]" in out
+        assert "DownstreamTask()  run one with `--downstream <name>`" in out
+        assert "Makes histograms" in out
+        assert "Makes the plots" in out
+        assert "└── histogram" in out
 
     def test_downstream_task_print_status_lists_downstream_tasks(
         self, config_factory: MainConfigFactory, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -521,7 +521,7 @@ class TestLawDownstreamListing:
         with patch("law.Task._print_status", return_value=False):
             dt._print_status(("0",))
 
-        assert "plot       Makes the plots" in capsys.readouterr().out
+        assert "Makes the plots" in capsys.readouterr().out
 
     def test_unknown_downstream_name_lists_available_tasks(
         self, config_factory: MainConfigFactory, tmp_path: Path
@@ -532,7 +532,7 @@ class TestLawDownstreamListing:
 
         with pytest.raises(ValueError, match="Unknown downstream task 'histgram'") as excinfo:
             _ = dt.downstream_config
-        assert "histogram  Makes histograms" in str(excinfo.value)
+        assert "Makes histograms" in str(excinfo.value)
 
 
 @pytest.mark.law

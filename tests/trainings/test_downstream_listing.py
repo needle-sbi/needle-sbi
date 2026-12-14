@@ -53,21 +53,49 @@ class TestDescribeDownstreamTasks:
         assert "No downstream tasks configured" in describe_downstream_tasks({})
         assert "No downstream tasks configured" in describe_downstream_tasks(None)
 
-    def test_lists_names_descriptions_requires_and_branches(self) -> None:
+    def test_draws_graph_branches_and_description_columns(self) -> None:
         text = describe_downstream_tasks(
             {
                 "histogram": _task(),
                 "plot": _task(
-                    f"{_MODULE}.UndocumentedTask",
+                    description="Plots",
                     requires=["histogram", "validation"],
                     expands={"num_jets": [1, 2], "syst": ["a", "b", "c"]},
                 ),
-            }
+            },
+            color=False,
         )
-        lines = text.splitlines()
 
-        assert lines[0] == "Downstream tasks (run one with `--downstream <name>`):"
-        assert lines[1] == "  histogram  Makes the histograms."
-        assert lines[2] == "  plot       (no description)"
-        assert lines[3] == "             [requires: histogram, validation; 6 branches over: num_jets, syst]"
-        assert len(lines) == 4
+        assert text.splitlines()[1:] == [
+            "└── plot            x(2 num_jets) x(3 syst)  Plots",
+            "    ├── histogram                            Makes the histograms.",
+            "    └── validation                           (not configured)",
+        ]
+
+    def test_empty_description_and_branch_column_leave_no_text(self) -> None:
+        text = describe_downstream_tasks({"plot": _task(f"{_MODULE}.UndocumentedTask")}, color=False)
+
+        assert text.splitlines()[1:] == ["└── plot"]
+
+    def test_shared_requirement_is_drawn_once(self) -> None:
+        text = describe_downstream_tasks(
+            {"a": _task(), "b": _task(requires=["a"]), "c": _task(requires=["a"])}, color=False
+        )
+
+        assert text.count("Makes the histograms.") == 3
+        assert "(see above)" in text
+
+    def test_circular_requirements_are_still_listed(self) -> None:
+        text = describe_downstream_tasks({"a": _task(requires=["b"]), "b": _task(requires=["a"])}, color=False)
+
+        assert "└── a" in text
+        assert "(circular requirement)" in text
+
+    def test_colors_only_when_requested(self) -> None:
+        tasks = {"histogram": _task()}
+
+        colored = describe_downstream_tasks(tasks, color=True)
+
+        assert "\033[32mDownstreamTask\033[0m()" in colored
+        assert "\033[34mhistogram\033[0m" in colored
+        assert "\033" not in describe_downstream_tasks(tasks, color=False)

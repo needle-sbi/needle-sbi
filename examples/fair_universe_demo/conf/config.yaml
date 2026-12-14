@@ -89,7 +89,6 @@ estimators:
 
 downstream_tasks:
   validation_nf:
-    description: "Validation plots of the normalizing flows' log-probabilities (one branch per flow)"
     args:
       _target_: examples.fair_universe_demo.fair_universe_demo.tasks.plot_nf.NormalizingFlowValidationTask
       root_dir: ${custom_settings.root_dir}
@@ -106,7 +105,6 @@ downstream_tasks:
         "nf_background_2jet&c_2p0",
       ]
   validation_classifier:
-    description: "Validation plots of the classifier: ROC curve, recall, confusion matrix"
     args:
       _target_: examples.fair_universe_demo.fair_universe_demo.tasks.plot_classifier.ClassifierValidationTask
       root_dir: ${custom_settings.root_dir}
@@ -114,7 +112,7 @@ downstream_tasks:
     expands:
       num_jets: [1, 2]
   histogram:
-    description: "Classifier-score histograms (hist.json) over a JES/TES grid; no plots"
+    description: "Classifier-score histograms (hist.json) over a JES/TES grid"
     args:
       _target_: examples.fair_universe_demo.fair_universe_demo.tasks.histogram.HistogramTask
       root_dir: ${custom_settings.root_dir}
@@ -147,7 +145,7 @@ downstream_tasks:
       output_dir: "${results_path_downstream}/scores/"
       test_settings_path: "examples/fair_universe_demo/conf/${custom_settings.test_settings_json}"
   plot:
-    description: "Final result plots (predicted vs. true mu); runs the whole chain, start here for plots"
+    description: "Final result plots (predicted vs. true mu). Root task for the whole chain"
     requires: ["score", "validation_nf", "validation_classifier"]
     args:
       _target_: examples.fair_universe_demo.fair_universe_demo.tasks.plot_results.PlottingTask
