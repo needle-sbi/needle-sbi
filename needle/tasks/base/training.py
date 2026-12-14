@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Type
+from typing import Any, Dict, Iterator, List, Literal, Type
 from urllib.parse import urlencode
 
 import hydra
@@ -94,6 +95,30 @@ def init_mlflow_store(results_path: str | os.PathLike[str]) -> str:
     os.makedirs(os.path.dirname(os.path.abspath(store_path)), exist_ok=True)
     with FileLock(os.path.abspath(store_path).rstrip(os.sep) + ".lock"):
         return get_or_create()
+
+
+@contextmanager
+def preserve_mlflow_tracking_uri() -> Iterator[None]:
+    """Restore MLflow's tracking URI and the ``MLFLOW_TRACKING_URI`` environment variable on exit.
+
+    ``mlflow.set_tracking_uri`` (called by Lightning's ``MLFlowLogger`` and by ``TrainingTask``
+    itself) also writes ``MLFLOW_TRACKING_URI`` to ``os.environ``. Without restoring it, a second
+    training in the same process with another ``results_path`` would read the first study's
+    database URI as a user override (see ``mlflow_tracking_uri``) and log into that study.
+    """
+    from mlflow.tracking._tracking_service import utils as tracking_utils
+
+    env_before = os.environ.get("MLFLOW_TRACKING_URI")
+    uri_before = tracking_utils._tracking_uri
+    try:
+        yield
+    finally:
+        # Resets MLflow's global URI (and its tracer provider); with None it also unsets the env variable.
+        mlflow.set_tracking_uri(uri_before)  # type: ignore[arg-type]
+        if env_before is None:
+            os.environ.pop("MLFLOW_TRACKING_URI", None)
+        else:
+            os.environ["MLFLOW_TRACKING_URI"] = env_before
 
 
 class StudyMLFlowLogger(MLFlowLogger):
@@ -288,6 +313,12 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
         return [*mlflow.pytorch.get_default_pip_requirements(), f"lightning=={lightning.__version__}"]  # type: ignore
 
     def run(self) -> None:
+        # The tracking URI MLflow and Lightning set while training must not leak into a later training of
+        # another study in the same process (e.g. sequential ``train_single`` calls).
+        with preserve_mlflow_tracking_uri():
+            self._train()
+
+    def _train(self) -> None:
         torch.set_float32_matmul_precision("high")
 
         if self.single:
@@ -326,6 +357,8 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
             n_folds=1 if self.single else self.estimator_config.expands.folds.num,
         )
 
+        # Resolved before Lightning's logger sets MLFLOW_TRACKING_URI as a side effect.
+        tracking_uri = mlflow_tracking_uri(self.results_path)
         mlflow_logger = self.mlflow_logger
 
         trainer: lightning.Trainer = hydra.utils.instantiate(
@@ -338,7 +371,7 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
         trainer.save_checkpoint(checkpoint_path)
 
         if mlflow_logger:
-            mlflow.set_tracking_uri(mlflow_tracking_uri(self.results_path))
+            mlflow.set_tracking_uri(tracking_uri)
             with mlflow.start_run(run_id=mlflow_logger.run_id):
                 # pt2 needs a concrete input_example; user models have arbitrary forward() signatures.
                 # Explicit pip_requirements skip MLflow's requirement inference, which reloads the model in a
