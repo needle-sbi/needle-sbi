@@ -26,6 +26,26 @@ from needle.utils.logging import ColorFormatter
 logger = ColorFormatter.get_logger("training")
 
 
+def mlflow_save_dir(results_path: str | os.PathLike[str]) -> str:
+    """Directory of the MLflow file store that ``TrainingTask`` logs to for a given results path."""
+    return os.path.join(str(results_path), "metrics")
+
+
+def init_mlflow_file_store(results_path: str | os.PathLike[str]) -> None:
+    """Create the MLflow file store under ``results_path`` once, before any training runs.
+
+    MLflow's ``FileStore`` creates its root directory and the default experiment (``0/meta.yaml``)
+    with an unguarded exists-then-create check. When several ``TrainingTask`` workers open the same
+    new store at once, all but one crash with ``Exception: Yaml file ... exists as ...``. Creating the
+    store up front from the single scheduling process avoids that race (issue #34).
+
+    A no-op if ``MLFLOW_TRACKING_URI`` is set: ``MLFlowLogger`` then logs to that server instead.
+    """
+    if os.getenv("MLFLOW_TRACKING_URI"):
+        return
+    mlflow.tracking.MlflowClient(tracking_uri=f"file:{mlflow_save_dir(results_path)}")
+
+
 class BaseTrainingTask(HydraParamsMixin, luigi.Task):
     """Backend-agnostic base for the leaf training task.
 
@@ -194,7 +214,7 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
             )
         return MLFlowLogger(
             experiment_name=experiment_name,
-            save_dir=os.path.join(self.results_path, "metrics"),  # type: ignore
+            save_dir=mlflow_save_dir(self.results_path),
             log_model=False,
         )
 
