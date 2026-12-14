@@ -42,7 +42,7 @@ repos:
       - id: mypy
         name: mypy
         language: system
-        entry: uv run mypy
+        entry: uv run mypy needle
         pass_filenames: false
         types: [python]
         stages: [manual]
