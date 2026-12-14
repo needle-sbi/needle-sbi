@@ -39,11 +39,13 @@ def init_mlflow_file_store(results_path: str | os.PathLike[str]) -> None:
     new store at once, all but one crash with ``Exception: Yaml file ... exists as ...``. Creating the
     store up front from the single scheduling process avoids that race (issue #34).
 
-    A no-op if ``MLFLOW_TRACKING_URI`` is set: ``MLFlowLogger`` then logs to that server instead.
+    A no-op when the effective tracking URI points to a non-local store.
     """
-    if os.getenv("MLFLOW_TRACKING_URI"):
-        return
-    mlflow.tracking.MlflowClient(tracking_uri=f"file:{mlflow_save_dir(results_path)}")
+    from mlflow.utils.uri import is_local_uri
+
+    tracking_uri = os.getenv("MLFLOW_TRACKING_URI") or f"file:{mlflow_save_dir(results_path)}"
+    if is_local_uri(tracking_uri):
+        mlflow.tracking.MlflowClient(tracking_uri=tracking_uri)
 
 
 class BaseTrainingTask(HydraParamsMixin, luigi.Task):
