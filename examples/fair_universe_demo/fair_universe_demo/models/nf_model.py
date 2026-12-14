@@ -4,7 +4,7 @@ Based on https://github.com/ibrahimEls/CNFParameterEstimation
 Adapted by K. Schmidt
 """
 
-from typing import Any, Literal, Tuple
+from typing import Literal, Tuple
 
 import lightning as L
 import torch

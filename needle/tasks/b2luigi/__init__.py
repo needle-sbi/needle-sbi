@@ -23,8 +23,9 @@ Usage (local):
 
 Usage (HTCondor/Slurm/LSF):
     Batch submission re-invokes the task on the worker node through the real
-    ``b2luigi`` CLI (``b2luigi batch-runner --classname ...``). Make sure a ``tasks.py`` re-exporting the task classes exists at
-    the project root (scaffolded by ``needle init --backend b2luigi``) and that the
+    ``b2luigi`` CLI (``b2luigi batch-runner --classname ...``).
+    Make sure a ``tasks.py`` re-exporting the task classes exists at the project root
+    (scaffolded by ``needle init --backend b2luigi``) and that the
     ``b2luigi`` console script is on ``PATH`` on worker nodes:
 
     from b2luigi.cli.utils import process_task_instance

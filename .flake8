@@ -1,0 +1,7 @@
+[flake8]
+max-line-length = 120
+extend-ignore = E203, W503, E704, E123, W293
+exclude = .git,.venv,__pycache__,build,docs/_build,notebooks
+per-file-ignores =
+    docs/conf.py:E501
+    examples/*:E501

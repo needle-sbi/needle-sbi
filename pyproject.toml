@@ -78,6 +78,9 @@ dev = [
     "pytest-benchmark[histogram]>=5.2",
     "snakeviz>=2.2.2",
     "torch-tb-profiler>=0.4.3",
+    "mypy>=2.4.1",
+    "types-pyyaml>=6.0.12.20261206",
+    "types-requests>=2.33.0.20261030",
 ]
 docs = [
     "sphinx>=7.0",

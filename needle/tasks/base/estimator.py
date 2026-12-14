@@ -61,7 +61,8 @@ class BaseEstimatorTask(BaseExpansionTask):
                             "fold": fold_task.fold_index,
                         }
                     )
-                    model_paths_dict[key] = training_task.output_as_dict(training_task.output())["ckpt"].path  # type: ignore
+                    ckpt_target = training_task.output_as_dict(training_task.output())["ckpt"]
+                    model_paths_dict[key] = ckpt_target.path  # type: ignore
 
         return model_paths_dict
 

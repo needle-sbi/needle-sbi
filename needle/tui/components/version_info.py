@@ -5,7 +5,6 @@ Disclaimer: Generated using Claude 4.6
 
 import json
 import os
-import re
 import sys
 import tomllib
 from importlib.metadata import PackageNotFoundError, version

@@ -142,9 +142,6 @@ def f_DER_deltaeta_jet_jet(data):
     return data
 
 
-from numpy import sqrt
-
-
 # undefined if PRI_n_jets <= 1:
 def f_DER_mass_jet_jet(data):
     """Calculate the invariant mass of the two jets.
