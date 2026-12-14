@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Type
+from typing import Any, Dict, Iterator, List, Literal, Type
 from urllib.parse import urlencode
 
 import hydra
@@ -27,25 +28,114 @@ logger = ColorFormatter.get_logger("training")
 
 
 def mlflow_save_dir(results_path: str | os.PathLike[str]) -> str:
-    """Directory of the MLflow file store that ``TrainingTask`` logs to for a given results path."""
-    return os.path.join(str(results_path), "metrics")
+    """Directory holding the local MLflow store (``mlflow.db``) and its artifacts for a given results path."""
+    return os.path.join(os.path.abspath(results_path), "metrics")
 
 
-def init_mlflow_file_store(results_path: str | os.PathLike[str]) -> None:
-    """Create the MLflow file store under ``results_path`` once, before any training runs.
+def mlflow_tracking_uri(results_path: str | os.PathLike[str]) -> str:
+    """Tracking URI ``TrainingTask`` logs to: ``MLFLOW_TRACKING_URI`` if set, else SQLite under ``results_path``."""
+    return os.getenv("MLFLOW_TRACKING_URI") or f"sqlite:///{os.path.join(mlflow_save_dir(results_path), 'mlflow.db')}"
 
-    MLflow's ``FileStore`` creates its root directory and the default experiment (``0/meta.yaml``)
-    with an unguarded exists-then-create check. When several ``TrainingTask`` workers open the same
-    new store at once, all but one crash with ``Exception: Yaml file ... exists as ...``. Creating the
-    store up front from the single scheduling process avoids that race (issue #34).
 
-    A no-op when the effective tracking URI points to a non-local store.
+def mlflow_experiment_name(results_path: str | os.PathLike[str]) -> str:
+    """Name of the single MLflow experiment of a study: its absolute results path.
+
+    One experiment holds every training run of the study; runs are told apart by their
+    ``est``/``syst``/``ens``/``fold`` (or ``est``/``mode=single``) tags. The absolute path keeps
+    studies apart when several share one tracking server via ``MLFLOW_TRACKING_URI``.
     """
+    return os.path.abspath(results_path)
+
+
+def init_mlflow_store(results_path: str | os.PathLike[str]) -> str:
+    """Create the study's MLflow store and experiment if needed, and return the experiment id.
+
+    A new SQLite store is created by running MLflow's database migrations. Several workers doing
+    that on the same new ``mlflow.db`` at once corrupt each other's migrations (``table ... already
+    exists``, ``Online migration expected to match one row``), and racing ``create_experiment`` calls
+    fail with ``RESOURCE_ALREADY_EXISTS``. For a local store, both steps therefore run under a file
+    lock next to the database. ``MainTask`` calls this once before scheduling any training (issue #34),
+    and every ``TrainingTask`` calls it again, so a ``TrainingTask`` run on its own is safe too.
+
+    With a remote ``MLFLOW_TRACKING_URI`` only the experiment is created, with the server's default
+    artifact location.
+    """
+    from filelock import FileLock
+    from mlflow.exceptions import MlflowException
+    from mlflow.utils.file_utils import local_file_uri_to_path
     from mlflow.utils.uri import is_local_uri
 
-    tracking_uri = os.getenv("MLFLOW_TRACKING_URI") or f"file:{mlflow_save_dir(results_path)}"
-    if is_local_uri(tracking_uri):
-        mlflow.tracking.MlflowClient(tracking_uri=tracking_uri)
+    tracking_uri = mlflow_tracking_uri(results_path)
+    experiment_name = mlflow_experiment_name(results_path)
+
+    store_path: str | None = None  # file system path of a local store, None for a remote one
+    if tracking_uri.startswith("sqlite:///"):
+        store_path = tracking_uri[len("sqlite:///") :]
+    elif is_local_uri(tracking_uri, is_tracking_or_registry_uri=True):
+        store_path = local_file_uri_to_path(tracking_uri)
+
+    def get_or_create() -> str:
+        client = mlflow.tracking.MlflowClient(tracking_uri=tracking_uri)
+        experiment = client.get_experiment_by_name(experiment_name)
+        if experiment is not None:
+            return experiment.experiment_id
+        # A SQLite store's default artifact root is ./mlartifacts in the worker's cwd: keep artifacts in the study.
+        artifact_location = Path(mlflow_save_dir(results_path), "artifacts").as_uri() if store_path else None
+        try:
+            return client.create_experiment(experiment_name, artifact_location=artifact_location)
+        except MlflowException:  # created concurrently through a remote server
+            experiment = client.get_experiment_by_name(experiment_name)
+            if experiment is None:
+                raise
+            return experiment.experiment_id
+
+    if store_path is None:
+        return get_or_create()
+
+    os.makedirs(os.path.dirname(os.path.abspath(store_path)), exist_ok=True)
+    with FileLock(os.path.abspath(store_path).rstrip(os.sep) + ".lock"):
+        return get_or_create()
+
+
+@contextmanager
+def preserve_mlflow_tracking_uri() -> Iterator[None]:
+    """Restore MLflow's tracking URI and the ``MLFLOW_TRACKING_URI`` environment variable on exit.
+
+    ``mlflow.set_tracking_uri`` (called by Lightning's ``MLFlowLogger`` and by ``TrainingTask``
+    itself) also writes ``MLFLOW_TRACKING_URI`` to ``os.environ``. Without restoring it, a second
+    training in the same process with another ``results_path`` would read the first study's
+    database URI as a user override (see ``mlflow_tracking_uri``) and log into that study.
+    """
+    from mlflow.tracking._tracking_service import utils as tracking_utils
+
+    env_before = os.environ.get("MLFLOW_TRACKING_URI")
+    uri_before = tracking_utils._tracking_uri
+    try:
+        yield
+    finally:
+        # Resets MLflow's global URI (and its tracer provider); with None it also unsets the env variable.
+        mlflow.set_tracking_uri(uri_before)  # type: ignore[arg-type]
+        if env_before is None:
+            os.environ.pop("MLFLOW_TRACKING_URI", None)
+        else:
+            os.environ["MLFLOW_TRACKING_URI"] = env_before
+
+
+class StudyMLFlowLogger(MLFlowLogger):
+    """``MLFlowLogger`` whose ``save_dir`` is the study's ``metrics/`` directory for any tracking URI.
+
+    Lightning's ``ModelCheckpoint`` writes to ``<logger.save_dir>/<experiment_id>/<run_id>/checkpoints``
+    and falls back to the worker's working directory when ``save_dir`` is ``None``, which
+    ``MLFlowLogger`` returns for every URI except ``file:``. Pinning it keeps those checkpoints in the study.
+    """
+
+    def __init__(self, *args: Any, metrics_dir: str, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._metrics_dir = metrics_dir
+
+    @property
+    def save_dir(self) -> str:
+        return self._metrics_dir
 
 
 class BaseTrainingTask(HydraParamsMixin, luigi.Task):
@@ -199,25 +289,22 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
         ]
 
     @property
-    def mlflow_logger(self) -> MLFlowLogger | bool:
+    def mlflow_logger(self) -> MLFlowLogger | Literal[False]:
         if not self.config.mlflow_logging:
             return False
 
         if self.single:
-            experiment_name = urlencode({"est": self.estimator, "mode": "single"})
+            tags: Dict[str, Any] = {"est": self.estimator, "mode": "single"}
         else:
-            experiment_name = urlencode(
-                {
-                    "est": self.estimator,
-                    "syst": self.systematic,
-                    "ens": self.ensemble,
-                    "fold": self.fold_index,
-                }
-            )
-        return MLFlowLogger(
-            experiment_name=experiment_name,
-            save_dir=mlflow_save_dir(self.results_path),
+            tags = {"est": self.estimator, "syst": self.systematic, "ens": self.ensemble, "fold": self.fold_index}
+        init_mlflow_store(self.results_path)
+        return StudyMLFlowLogger(
+            experiment_name=mlflow_experiment_name(self.results_path),
+            run_name=urlencode(tags),
+            tracking_uri=mlflow_tracking_uri(self.results_path),
+            tags={key: str(value) for key, value in tags.items()},
             log_model=False,
+            metrics_dir=mlflow_save_dir(self.results_path),
         )
 
     @staticmethod
@@ -226,6 +313,12 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
         return [*mlflow.pytorch.get_default_pip_requirements(), f"lightning=={lightning.__version__}"]  # type: ignore
 
     def run(self) -> None:
+        # The tracking URI MLflow and Lightning set while training must not leak into a later training of
+        # another study in the same process (e.g. sequential ``train_single`` calls).
+        with preserve_mlflow_tracking_uri():
+            self._train()
+
+    def _train(self) -> None:
         torch.set_float32_matmul_precision("high")
 
         if self.single:
@@ -264,6 +357,8 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
             n_folds=1 if self.single else self.estimator_config.expands.folds.num,
         )
 
+        # Resolved before Lightning's logger sets MLFLOW_TRACKING_URI as a side effect.
+        tracking_uri = mlflow_tracking_uri(self.results_path)
         mlflow_logger = self.mlflow_logger
 
         trainer: lightning.Trainer = hydra.utils.instantiate(
@@ -276,6 +371,7 @@ class BaseTrainingTask(HydraParamsMixin, luigi.Task):
         trainer.save_checkpoint(checkpoint_path)
 
         if mlflow_logger:
+            mlflow.set_tracking_uri(tracking_uri)
             with mlflow.start_run(run_id=mlflow_logger.run_id):
                 # pt2 needs a concrete input_example; user models have arbitrary forward() signatures.
                 # Explicit pip_requirements skip MLflow's requirement inference, which reloads the model in a

@@ -175,6 +175,38 @@ class TestLawTrainingTask:
         )
         assert task.mlflow_logger is False
 
+    def test_mlflow_logger_logs_to_one_study_experiment_with_run_tags(
+        self, config_factory: MainConfigFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+        config_file = _write_config(config_factory(), tmp_path)
+        estimator_name = list(config_factory().estimators.keys())[0]
+
+        task = TrainingTask(
+            config_file=config_file,
+            estimator=estimator_name,
+            systematic="nominal",
+            ensemble=1,
+            fold_index=2,
+            results_path=str(tmp_path),
+            branch=0,
+        )
+        mlflow_logger = task.mlflow_logger
+        assert mlflow_logger
+        mlflow_logger.log_metrics({"loss": 1.0})
+
+        run = mlflow_logger.experiment.get_run(mlflow_logger.run_id)
+        experiment = mlflow_logger.experiment.get_experiment(run.info.experiment_id)
+        assert (tmp_path / "metrics" / "mlflow.db").is_file()
+        assert experiment.name == str(tmp_path)
+        assert run.info.run_name == f"est={estimator_name}&syst=nominal&ens=1&fold=2"
+        assert {k: run.data.tags[k] for k in ("est", "syst", "ens", "fold")} == {
+            "est": estimator_name,
+            "syst": "nominal",
+            "ens": "1",
+            "fold": "2",
+        }
+
     def test_create_branch_map_is_single_branch(self, config_factory: MainConfigFactory, tmp_path: Path) -> None:
         config_file = _write_config(config_factory(), tmp_path)
         estimator_name = list(config_factory().estimators.keys())[0]
@@ -487,7 +519,7 @@ class TestLawMainTask:
 
         MainTask(config_file=config_file, results_path=str(results_path)).requires()
 
-        assert (results_path / "metrics" / "0" / "meta.yaml").is_file()
+        assert (results_path / "metrics" / "mlflow.db").is_file()
 
     def test_requires_skips_mlflow_store_when_logging_disabled(
         self, config_factory: MainConfigFactory, tmp_path: Path
