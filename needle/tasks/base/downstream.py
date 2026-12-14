@@ -1,15 +1,66 @@
 from __future__ import annotations
 
+import math
 from functools import cached_property
-from typing import Any, Dict, Type
+from typing import Any, Dict, Mapping, Optional, Type
 
 import luigi
+from hydra.utils import get_class
 
 from needle.tasks.mixins.hydra import HydraParamsMixin
 from needle.utils.config_schema import DownstreamTaskConfig
 from needle.utils.logging import ColorFormatter
 
 logger = ColorFormatter.get_logger("downstream")
+
+
+def downstream_task_summary(task_config: DownstreamTaskConfig) -> str:
+    """One-line description of a downstream task.
+
+    Uses the config's ``description`` if set, else the first line of the docstring of the
+    ``args._target_`` class. Returns an empty string if neither is available (no ``_target_``,
+    the class cannot be imported, or it has no docstring of its own).
+    """
+    if task_config.description:
+        return " ".join(str(task_config.description).split())
+
+    target = (task_config.args or {}).get("_target_")
+    if not target:
+        return ""
+    try:
+        cls = get_class(str(target))
+    except Exception:  # an unimportable target must not break status printing
+        return ""
+    doc = cls.__dict__.get("__doc__")  # own docstring only, not luigi.Task's
+    if not doc or not doc.strip():
+        return ""
+    return doc.strip().splitlines()[0].strip()
+
+
+def describe_downstream_tasks(downstream_tasks: Optional[Mapping[str, DownstreamTaskConfig]]) -> str:
+    """Human-readable list of the configured downstream tasks, one entry per ``downstream_tasks`` key.
+
+    Each entry shows the task name with its one-line summary (see ``downstream_task_summary``), plus
+    the downstream tasks it requires and the number of branches its ``expands`` block creates.
+    """
+    if not downstream_tasks:
+        return "No downstream tasks configured (add them under `downstream_tasks` in the config)."
+
+    width = max(len(name) for name in downstream_tasks)
+    lines = ["Downstream tasks (run one with `--downstream <name>`):"]
+    for name, task_config in downstream_tasks.items():
+        lines.append(f"  {name:<{width}}  {downstream_task_summary(task_config) or '(no description)'}")
+
+        details = []
+        if task_config.requires:
+            details.append("requires: " + ", ".join(task_config.requires))
+        if task_config.expands:
+            n_branches = math.prod(len(values) for values in task_config.expands.values())
+            details.append(f"{n_branches} branches over: " + ", ".join(task_config.expands))
+        if details:
+            lines.append(f"  {'':<{width}}  [{'; '.join(details)}]")
+
+    return "\n".join(lines)
 
 
 class BaseDownstreamMixin(HydraParamsMixin):
@@ -31,9 +82,12 @@ class BaseDownstreamMixin(HydraParamsMixin):
 
     @property
     def downstream_config(self) -> DownstreamTaskConfig:
-        if not self.config.downstream_tasks:
-            raise ValueError(f"No entries were found for downstream Tasks: {self.config.downstream_tasks}")
-        return self.config.downstream_tasks[self.downstream]
+        downstream_tasks = self.config.downstream_tasks
+        if not downstream_tasks or self.downstream not in downstream_tasks:
+            raise ValueError(
+                f"Unknown downstream task '{self.downstream}'.\n" f"{describe_downstream_tasks(downstream_tasks)}"
+            )
+        return downstream_tasks[self.downstream]
 
     @property
     def batch_resources(self) -> Dict[str, Any]:

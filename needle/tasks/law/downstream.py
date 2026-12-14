@@ -35,7 +35,7 @@ import luigi
 from omegaconf import DictConfig, OmegaConf
 
 from needle.tasks.base.downstream import BaseDownstreamMixin
-from needle.tasks.law.mixins import CollectOutputMixin
+from needle.tasks.law.mixins import CollectOutputMixin, DownstreamListingMixin
 from needle.tasks.law.workflows import (
     HTCondorWorkflow,
     LocalWorkflow,
@@ -55,6 +55,7 @@ class BranchTuple(NamedTuple):
 
 
 class DownstreamTask(
+    DownstreamListingMixin,
     BaseDownstreamMixin,
     CollectOutputMixin,
     LocalWorkflow,

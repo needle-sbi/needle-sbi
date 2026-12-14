@@ -11,6 +11,7 @@ run (see ``pyproject.toml`` ``addopts``).
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import law
 import omegaconf
@@ -479,6 +480,59 @@ class TestLawMainTask:
 # ---------------------------------------------------------------------------
 # DownstreamTask branching
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.law
+class TestLawDownstreamListing:
+    """``--print-status`` lists the configured downstream tasks (issue #34)."""
+
+    _DOWNSTREAM = {
+        "histogram": DownstreamTaskConfig(description="Makes histograms", args={"_target_": "some.module.Task"}),
+        "plot": DownstreamTaskConfig(
+            description="Makes the plots", requires=["histogram"], args={"_target_": "some.module.Plot"}
+        ),
+    }
+
+    def test_main_task_print_status_lists_downstream_tasks(
+        self, config_factory: MainConfigFactory, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        config_file = _write_config(config_factory(), tmp_path)
+        # A separate results dir, so there is no cached config.yaml to compare the edited config against.
+        main = MainTask(config_file=config_file, results_path=str(tmp_path / "runs"))
+        main.config.downstream_tasks = self._DOWNSTREAM
+
+        main._print_status(("0",))
+        out = capsys.readouterr().out
+
+        assert "MainTask" in out  # law's own status tree is still printed first
+        assert "Downstream tasks (run one with `--downstream <name>`):" in out
+        assert "histogram  Makes histograms" in out
+        assert "plot       Makes the plots" in out
+        assert "[requires: histogram]" in out
+
+    def test_downstream_task_print_status_lists_downstream_tasks(
+        self, config_factory: MainConfigFactory, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        config_file = _write_config(config_factory(), tmp_path)
+        dt = DownstreamTask(config_file=config_file, downstream="histogram", results_path=str(tmp_path))
+        dt.config = MainConfig(downstream_tasks=self._DOWNSTREAM)
+
+        # Only the listing is under test here; law's tree would instantiate the wrapped tasks.
+        with patch("law.Task._print_status", return_value=False):
+            dt._print_status(("0",))
+
+        assert "plot       Makes the plots" in capsys.readouterr().out
+
+    def test_unknown_downstream_name_lists_available_tasks(
+        self, config_factory: MainConfigFactory, tmp_path: Path
+    ) -> None:
+        config_file = _write_config(config_factory(), tmp_path)
+        dt = DownstreamTask(config_file=config_file, downstream="histgram", results_path=str(tmp_path))
+        dt.config = MainConfig(downstream_tasks=self._DOWNSTREAM)
+
+        with pytest.raises(ValueError, match="Unknown downstream task 'histgram'") as excinfo:
+            _ = dt.downstream_config
+        assert "histogram  Makes histograms" in str(excinfo.value)
 
 
 @pytest.mark.law

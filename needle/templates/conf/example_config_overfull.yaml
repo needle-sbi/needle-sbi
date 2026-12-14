@@ -24,6 +24,7 @@ estimators:
 
 downstream_tasks:
   downstream_A:  # name of this downstream Task
+    description: ""  # optional one-liner shown by `law run MainTask --print-status 0`
     args:
       _target_: ""  # mandatory field that points to your luigi Task
       my_parameter: ""  # any number of arbitrary args for your Task
