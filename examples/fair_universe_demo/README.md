@@ -35,8 +35,13 @@ If `setup.sh`/`law.cfg` do not exist yet, run `needle init` once in the reposito
 
 ```bash
 cd examples/fair_universe_demo
-law run DownstreamTask --downstream histogram --config-file conf/config.yaml
+law run DownstreamTask --downstream plot --config-file conf/config.yaml
 ```
+
+`plot` is the last task of the analysis chain: it trains the estimators, runs every downstream task it
+needs and writes the result plots to `<results_path_downstream>/plots`. To see the available
+downstream tasks with a short description, and which ones are already complete, run
+`law run MainTask --config-file conf/config.yaml --print-status 0`.
 
 The demo install matters for the `fair_universe_demo.*` `_target_`s shown below (and for b2luigi
 task registration). The checked-in configs use `examples.*` `_target_`s, which import straight from
