@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import TYPE_CHECKING
+
 import luigi
+import omegaconf
+import pytest
 
 from needle.tasks.base.downstream import (
+    BaseDownstreamMixin,
     describe_downstream_tasks,
     downstream_task_summary,
 )
 from needle.utils.config_schema import DownstreamTaskConfig
+
+if TYPE_CHECKING:
+    from tests.conftest import MainConfigFactory
 
 _MODULE = __name__
 
@@ -99,3 +108,58 @@ class TestDescribeDownstreamTasks:
         assert "\033[32mDownstreamTask\033[0m()" in colored
         assert "\033[34mhistogram\033[0m" in colored
         assert "\033" not in describe_downstream_tasks(tasks, color=False)
+
+
+class _PlainDownstreamTask(BaseDownstreamMixin, luigi.Task):
+    """Minimal backend-free task, so the default test run covers the missing-``--downstream`` hint."""
+
+
+class _DownstreamTaskWithExtraParam(BaseDownstreamMixin, luigi.Task):
+    extra: str = luigi.Parameter()  # type: ignore[assignment]
+
+
+class TestMissingDownstreamParameter:
+    """Without ``--downstream``, the missing-parameter error lists the configured downstream tasks."""
+
+    @staticmethod
+    def _config_file(config_factory: MainConfigFactory, tmp_path: Path) -> str:
+        config = config_factory()
+        config.downstream_tasks = {
+            "histogram": _task(description="Makes histograms"),
+            "plot": _task(description="Makes the plots", requires=["histogram"]),
+        }
+        config._resolved = True
+        config_file = tmp_path / "config.yaml"
+        omegaconf.OmegaConf.save(config, config_file, resolve=True)
+        return str(config_file)
+
+    def test_error_lists_the_downstream_tasks(self, config_factory: MainConfigFactory, tmp_path: Path) -> None:
+        config_file = self._config_file(config_factory, tmp_path)
+
+        with pytest.raises(luigi.parameter.MissingParameterException) as excinfo:
+            _PlainDownstreamTask(config_file=config_file)
+
+        message = str(excinfo.value)
+        assert "requires the 'downstream' parameter to be set" in message
+        assert "run one with `--downstream <name>`" in message
+        assert "Makes histograms" in message
+        assert "Makes the plots" in message
+
+    def test_unreadable_config_keeps_the_original_error(self, tmp_path: Path) -> None:
+        missing = tmp_path / "nope" / "config.yaml"
+
+        with pytest.raises(luigi.parameter.MissingParameterException) as excinfo:
+            _PlainDownstreamTask(config_file=str(missing))
+
+        message = str(excinfo.value)
+        assert "requires the 'downstream' parameter to be set" in message
+        assert f"Could not read the config '{missing}'" in message
+
+    def test_other_missing_parameters_are_left_alone(self, config_factory: MainConfigFactory, tmp_path: Path) -> None:
+        config_file = self._config_file(config_factory, tmp_path)
+
+        with pytest.raises(luigi.parameter.MissingParameterException) as excinfo:
+            _DownstreamTaskWithExtraParam(config_file=config_file, downstream="histogram")
+
+        assert "requires the 'extra' parameter to be set" in str(excinfo.value)
+        assert "run one with" not in str(excinfo.value)

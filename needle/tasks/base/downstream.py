@@ -3,12 +3,12 @@ from __future__ import annotations
 import os
 import sys
 from functools import cached_property
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, Type
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Type
 
 import luigi
 from hydra.utils import get_class
 
-from needle.tasks.mixins.hydra import HydraParamsMixin
+from needle.tasks.mixins.hydra import HydraParamsMixin, load_main_config
 from needle.utils.config_schema import DownstreamTaskConfig
 from needle.utils.logging import ColorFormatter
 
@@ -151,6 +151,37 @@ class BaseDownstreamMixin(HydraParamsMixin):
         default="runs",
         significant=False,
     )  # type: ignore
+
+    @classmethod
+    def get_param_values(
+        cls, params: Sequence[Tuple[str, luigi.Parameter]], args: Sequence[Any], kwargs: Dict[str, Any]
+    ) -> Any:
+        """Add the list of configured downstream tasks to the error when ``--downstream`` is missing.
+
+        Without ``--downstream`` there is no task to run, and luigi only says the parameter is
+        required. The config is already known (``--config-file``/``--hydra-overrides`` or their
+        defaults), so read it and append the same list ``--print-status`` shows.
+        """
+        try:
+            return super().get_param_values(params, args, kwargs)  # type: ignore[misc]
+        except luigi.parameter.MissingParameterException as err:
+            if not str(err).endswith("requires the 'downstream' parameter to be set"):
+                raise
+            raise luigi.parameter.MissingParameterException(
+                f"{err}\n\n{cls._downstream_listing_for(dict(params), kwargs)}"
+            ) from None
+
+    @classmethod
+    def _downstream_listing_for(cls, params: Dict[str, luigi.Parameter], kwargs: Dict[str, Any]) -> str:
+        """``describe_downstream_tasks`` for the config the given task parameters point to."""
+        family = cls.get_task_family()  # type: ignore[attr-defined]
+        config_file = kwargs.get("config_file") or params["config_file"].task_value(family, "config_file")
+        overrides = kwargs.get("hydra_overrides") or params["hydra_overrides"].task_value(family, "hydra_overrides")
+        try:
+            config = load_main_config(config_file, overrides)
+        except Exception as cfg_err:  # the listing is only a hint, never hide the original error
+            return f"(Could not read the config '{config_file}' to list the downstream tasks: {cfg_err})"
+        return describe_downstream_tasks(config.downstream_tasks)
 
     @property
     def downstream_config(self) -> DownstreamTaskConfig:

@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import law
+import luigi
 import omegaconf
 import pytest
 
@@ -533,6 +534,19 @@ class TestLawDownstreamListing:
         with pytest.raises(ValueError, match="Unknown downstream task 'histgram'") as excinfo:
             _ = dt.downstream_config
         assert "Makes histograms" in str(excinfo.value)
+
+    def test_missing_downstream_parameter_lists_available_tasks(
+        self, config_factory: MainConfigFactory, tmp_path: Path
+    ) -> None:
+        config = config_factory()
+        config.downstream_tasks = self._DOWNSTREAM
+        config_file = _write_config(config, tmp_path)
+
+        with pytest.raises(luigi.parameter.MissingParameterException) as excinfo:
+            DownstreamTask(config_file=config_file, results_path=str(tmp_path))
+
+        assert "requires the 'downstream' parameter to be set" in str(excinfo.value)
+        assert "Makes the plots" in str(excinfo.value)
 
 
 @pytest.mark.law
